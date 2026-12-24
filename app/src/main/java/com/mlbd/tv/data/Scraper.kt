@@ -378,9 +378,9 @@ object Scraper {
     fun extractJsRedirect(html: String): String? {
         if (html.length > 200_000) return null   // gateways are tiny pages
         val patterns = listOf(
-            Regex("""location\.replace\(\s*["']([^"']+["']"""),
-            Regex("""window\.location(?:\.href)?\s*=\s*["']([^"']+["']"""),
-            Regex("""(?<![\w.])location\.href\s*=\s*["']([^"']+["']"""),
+            Regex("""location\.replace\(\s*["']([^"']+)["']"""),
+            Regex("""window\.location(?:\.href)?\s*=\s*["']([^"']+)["']"""),
+            Regex("""(?<![\w.])location\.href\s*=\s*["']([^"']+)["']"""),
             Regex("""<meta[^>]+http-equiv=["']?refresh["']?[^>]+content=["'][^"']*url=([^"'>\s]+)""", RegexOption.IGNORE_CASE)
         )
         for (p in patterns) {
