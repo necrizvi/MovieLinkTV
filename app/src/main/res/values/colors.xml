@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Site-matched dark navy/slate TV palette -->
+    <color name="bg">#070C15</color>
+    <color name="card">#111A2B</color>
+    <color name="card_hi">#18233A</color>
+    <color name="accent_green">#1FD196</color>
+    <color name="accent_cyan">#37D9EE</color>
+    <color name="text_primary">#F2F6FB</color>
+    <color name="text_muted">#8FA0B8</color>
+    <color name="badge_pink">#F50F51</color>
+    <color name="focus_stroke">#1FD196</color>
+    <color name="overlay_scrim">#CC070C15</color>
+    <color name="transparent">#00000000</color>
+</resources>

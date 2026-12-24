@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Network security: the app talks to dynamically-resolved mirrors that may serve
+  media over plain HTTP on rare legacy hosts, so cleartext is permitted. All
+  primary catalog/mirror endpoints are HTTPS. TLS is not user-disabled.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
