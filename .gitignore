@@ -1,0 +1,28 @@
+# Gradle
+.gradle/
+build/
+**/build/
+!src/**/build/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+local.properties
+
+# Signing — never commit the release keystore
+app/mlbd-release.keystore
+*.jks
+*.keystore
+!debug.keystore
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs / crash dumps
+*.log
+crash_log.txt
+crash_pending
