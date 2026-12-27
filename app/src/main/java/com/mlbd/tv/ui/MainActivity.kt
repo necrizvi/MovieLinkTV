@@ -23,10 +23,12 @@ import com.mlbd.tv.R
 import com.mlbd.tv.data.Category
 import com.mlbd.tv.data.MediaCard
 import com.mlbd.tv.data.Net
+import com.mlbd.tv.data.NetGuard
 import com.mlbd.tv.data.Rail
 import com.mlbd.tv.data.Resolver
 import com.mlbd.tv.data.Scraper
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jsoup.Jsoup
 
 /**
@@ -39,6 +41,12 @@ import org.jsoup.Jsoup
  * D-pad safety: every focusable element is a real, visible item in a row;
  * there are no invisible/overlay focusables, so focus search cannot get
  * trapped. If content is empty, focus returns to the top bar.
+ *
+ * Offline resilience: every load (home, category, search, page jump) is
+ * bounded by the shared 20s budget. While waiting or failing, a non-crashing
+ * status line shows "No internet connection — waiting to reconnect…"; the
+ * NetGuard watcher auto-reloads the current page the instant connectivity
+ * returns, and after 20s the status becomes a D-pad focusable Retry.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -70,6 +78,48 @@ class MainActivity : AppCompatActivity() {
 
     private var homeRows: List<Row>? = null       // remembered home screen
     private var homePills: List<Category>? = null
+
+    // ---- offline / bounded-timeout layer ------------------------------------
+    // One 20s budget per loading state; on expiry the spinner becomes a
+    // D-pad focusable Retry. While waiting, a reconnect flips straight back
+    // into an automatic reload of whatever was being loaded.
+    private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var retryAction: (() -> Unit)? = null
+    private var watcher: NetGuard.Watcher? = null
+    private val waitingUpgrade = Runnable {
+        // The 20s budget expired while waiting: park the user on a retry.
+        showStatusError("Connection timed out — Press OK to Retry")
+    }
+
+    /**
+     * Non-crashing waiting state: shows the reason, arms the shared 20s
+     * timeout, and stores the action to (re)run — automatically on
+     * connectivity restore, or manually via the focusable Retry.
+     */
+    private fun showWaiting(text: String, retry: () -> Unit) {
+        retryAction = retry
+        statusText.text = text
+        statusText.visibility = View.VISIBLE
+        statusText.isFocusable = false
+        statusText.isClickable = false
+        statusText.setOnClickListener(null)
+        uiHandler.removeCallbacks(waitingUpgrade)
+        uiHandler.postDelayed(waitingUpgrade, NetGuard.LOADING_TIMEOUT_MS)
+    }
+
+    /**
+     * Terminal failure state: the status line becomes a D-pad focusable
+     * "Retry" button. No dialog, no crash — the app stays interactive.
+     */
+    private fun showStatusError(text: String) {
+        uiHandler.removeCallbacks(waitingUpgrade)
+        statusText.text = text
+        statusText.visibility = View.VISIBLE
+        statusText.isFocusable = true
+        statusText.isClickable = true
+        statusText.setOnClickListener { retryAction?.invoke() ?: fullReload() }
+        statusText.requestFocus()
+    }
 
     private companion object {
         const val T_TITLE = 0
@@ -301,8 +351,18 @@ class MainActivity : AppCompatActivity() {
             if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) { doSearch(); true } else false
         }
 
-        statusText.setOnClickListener { fullReload() }
+        statusText.setOnClickListener { retryAction?.invoke() ?: fullReload() }
         statusText.isFocusable = false
+
+        // Network watcher: as soon as connectivity returns while a load is
+        // pending/failed, the CURRENT page/category/detail reloads itself.
+        watcher = NetGuard.Watcher(this,
+            onRestored = {
+                val act = retryAction
+                if (act != null) act() else if (loading) Unit else if (rows.isEmpty()) fullReload()
+            },
+            onLost = { if (loading) showWaiting("No internet connection — waiting to reconnect…") { retryAction?.invoke() ?: fullReload(force = false) } }
+        ).also { it.start() }
 
         fullReload()
     }
@@ -354,22 +414,41 @@ class MainActivity : AppCompatActivity() {
         val b = base ?: return
         if (loading) return
         loading = true
-        showStatus(if (firstLoad) "Loading $catalogTitle…" else "Loading page $page…")
-        lifecycleScope.launch {
-            val result = Scraper.catalogPage(b, urlForPage)
+        showWaiting(if (firstLoad) "Loading $catalogTitle…" else "Loading page $page…") {
             loading = false
-            hideStatus()
-            if (result == null) {
-                if (cards.isEmpty()) showStatusError(getString(R.string.error_generic))
-                Toast.makeText(this@MainActivity, "Could not load page", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            cards.clear()
-            cards.addAll(result.cards)
-            pageInfo = result.pageInfo
-            rebuildCatalogRows()
-            if (result.cards.isEmpty()) {
-                showStatus("No results on page $page")
+            loadCatalogPage(urlForPage, page, firstLoad)
+        }
+        lifecycleScope.launch {
+            // Bounded like every other loading state: 20s, never an endless
+            // spinner. Scraper.catalogPage itself never throws (null-safe).
+            val result = try {
+                withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) { Scraper.catalogPage(b, urlForPage) }
+            } catch (_: Exception) { null }
+            if (!isFinishing && !isDestroyed) {
+                loading = false
+                uiHandler.removeCallbacks(waitingUpgrade)
+                if (result == null) {
+                    if (cards.isEmpty()) {
+                        if (!NetGuard.isOnline(applicationContext)) {
+                            showWaiting("No internet connection — waiting to reconnect…") {
+                                loadCatalogPage(urlForPage, page, firstLoad)
+                            }
+                        } else {
+                            showStatusError("Connection timed out — Press OK to Retry")
+                            Toast.makeText(this@MainActivity, "Could not load page", Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        Toast.makeText(this@MainActivity, "Could not load page", Toast.LENGTH_SHORT).show()
+                    }
+                    return@launch
+                }
+                cards.clear()
+                cards.addAll(result.cards)
+                pageInfo = result.pageInfo
+                rebuildCatalogRows()
+                if (result.cards.isEmpty()) {
+                    showStatus("No results on page $page")
+                }
             }
         }
     }
@@ -388,13 +467,6 @@ class MainActivity : AppCompatActivity() {
     private fun showStatus(text: String) {
         statusText.text = text
         statusText.visibility = View.VISIBLE
-    }
-
-    private fun showStatusError(text: String) {
-        statusText.text = text
-        statusText.visibility = View.VISIBLE
-        statusText.isFocusable = true
-        statusText.requestFocus()
     }
 
     private fun hideStatus() {
@@ -424,27 +496,50 @@ class MainActivity : AppCompatActivity() {
     /** Full pipeline: resolve server → load home (rails + pills). Never crashes. */
     fun fullReload(force: Boolean = false) {
         loading = true
-        showStatus("Resolving active server (hub → dynamic apex → mirrors)…")
+        showWaiting("Resolving active server (hub → dynamic apex → mirrors)…") {
+            loading = false
+            fullReload(force)
+        }
         lifecycleScope.launch {
             try {
-                val st = Resolver.resolve(applicationContext, force = force)
+                val st = withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) {
+                    Resolver.resolve(applicationContext, force = force)
+                }
+                if (st == null || !NetGuard.isOnline(applicationContext)) {
+                    loading = false
+                    // Offline (or resolver hung): waiting overlay, auto-reload
+                    // on reconnect, manual Retry after the 20s budget.
+                    showWaiting("No internet connection — waiting to reconnect…") {
+                        fullReload(force)
+                    }
+                    return@launch
+                }
                 base = st.activeBase
                 serverState = st
 
                 // Smart fetch: silent mirror re-resolution + retry on failure,
                 // and one extra recovery pass when the home page renders empty
-                // (rotated domain / expired session).
-                var html = Net.getHtmlSmart(st.activeBase)
+                // (rotated domain / expired session) — all inside the same
+                // 20s budget so startup never hangs.
+                var html = withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) {
+                    Net.getHtmlSmart(st.activeBase)
+                }
                 var parsed = html?.let { parseHome(it, st.activeBase) }
                 if (parsed == null || parsed.third.isEmpty()) {
                     val host = try { java.net.URL(st.activeBase).host } catch (_: Exception) { null }
                     Net.recoverCycle(host, "home page empty or unreachable")
-                    html = Net.getHtmlSmart(st.activeBase)
+                    html = withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) {
+                        Net.getHtmlSmart(st.activeBase)
+                    }
                     parsed = html?.let { parseHome(it, st.activeBase) }
                 }
                 if (html == null || parsed == null) {
                     loading = false
-                    showStatusError("Could not reach any server. Check network or set a domain manually (Server/Domain button).")
+                    if (!NetGuard.isOnline(applicationContext)) {
+                        showWaiting("No internet connection — waiting to reconnect…") { fullReload(force) }
+                    } else {
+                        showStatusError("Connection timed out — Press OK to Retry (or use Server/Domain to pick a mirror)")
+                    }
                     return@launch
                 }
 
@@ -455,19 +550,33 @@ class MainActivity : AppCompatActivity() {
                 pillsRow.adapter = PillsAdapter(pills) { c ->
                     if (c.href.isNotBlank()) openCatalog(c.label, c.href)
                 }
+                retryAction = null
+                uiHandler.removeCallbacks(waitingUpgrade)
                 hideStatus()
                 loading = false
                 searchBox.requestFocus()
             } catch (e: Exception) {
-                // Startup must never crash: show a retryable error instead.
+                // Startup must never crash: route ANY throwable (offline,
+                // timeout, parse bomb) into the retryable waiting state.
                 loading = false
-                showStatusError("Startup failed: ${e.message ?: e.javaClass.simpleName} — press here or use Server/Domain to retry.")
+                if (Net.isTransientNetworkError(e) || !NetGuard.isOnline(applicationContext)) {
+                    showWaiting("No internet connection — waiting to reconnect…") { fullReload(force) }
+                } else {
+                    showStatusError("Connection timed out — Press OK to Retry (${e.message ?: e.javaClass.simpleName})")
+                }
             }
         }
     }
 
     override fun onBackPressed() {
         if (catalogTitle.isNotBlank() && homeRows != null) goHome() else super.onBackPressed()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        watcher?.stop()
+        watcher = null
+        uiHandler.removeCallbacksAndMessages(null)
     }
 
     /**

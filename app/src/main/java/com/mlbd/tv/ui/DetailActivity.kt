@@ -12,13 +12,20 @@ import androidx.recyclerview.widget.RecyclerView
 import coil.load
 import com.mlbd.tv.R
 import com.mlbd.tv.data.Net
+import com.mlbd.tv.data.NetGuard
 import com.mlbd.tv.data.Resolver
 import com.mlbd.tv.data.Scraper
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Detail screen: meta + "Watch Online" stream list parsed from the embedded
  * /p/<token> player page (window.__PD2 JSON → per-episode HLS/MP4 options).
+ *
+ * Offline resilience: the whole detail fetch + player-page scrape is bounded
+ * by the shared 20s budget; failures route to a reconnecting status line with
+ * a D-pad focusable Retry, and the NetGuard watcher auto-reloads this screen
+ * the moment connectivity returns. Never crashes, never spins forever.
  */
 class DetailActivity : AppCompatActivity() {
 
@@ -32,6 +39,35 @@ class DetailActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
 
     private var detailUrl: String = ""
+
+    // ---- offline / bounded-timeout layer ------------------------------------
+    private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var watcher: NetGuard.Watcher? = null
+    private val timeoutUpgrade = Runnable {
+        // 20s budget gone: D-pad focusable Retry instead of an endless spinner.
+        showStatusError("Connection timed out — Press OK to Retry")
+    }
+
+    private fun showWaiting(text: String) {
+        statusText.text = text
+        statusText.visibility = View.VISIBLE
+        statusText.isFocusable = false
+        statusText.isClickable = false
+        statusText.setOnClickListener(null)
+        uiHandler.removeCallbacks(timeoutUpgrade)
+        uiHandler.postDelayed(timeoutUpgrade, NetGuard.LOADING_TIMEOUT_MS)
+    }
+
+    /** Terminal state: focusable Retry; reconnect auto-runs [loadDetail]. */
+    private fun showStatusError(text: String) {
+        uiHandler.removeCallbacks(timeoutUpgrade)
+        statusText.text = text
+        statusText.visibility = View.VISIBLE
+        statusText.isFocusable = true
+        statusText.isClickable = true
+        statusText.setOnClickListener { loadDetail() }
+        statusText.requestFocus()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,31 +88,43 @@ class DetailActivity : AppCompatActivity() {
         streamList.itemAnimator = null
 
         loadDetail()
+
+        // Watcher: auto-reload the detail screen the moment connectivity
+        // returns (whether we are mid-load or parked on the Retry state).
+        watcher = NetGuard.Watcher(this, onRestored = {
+            if (statusText.visibility == View.VISIBLE) loadDetail()
+        }).also { it.start() }
     }
 
     private fun loadDetail() {
-        statusText.visibility = View.VISIBLE
-        statusText.isFocusable = false
-        statusText.text = "Fetching streams…"
+        showWaiting("Fetching streams…")
         lifecycleScope.launch {
             try {
                 // detailUrl is stored RELATIVE (survives domain rotation); it is
                 // re-rooted onto the current active mirror at request time, and
-                // getHtmlSmart silently recovers expired sessions/hosts.
+                // getHtmlSmart silently recovers expired sessions/hosts. The
+                // whole fetch+parse is bounded by the shared 20s timeout.
                 val url = Net.absolutizeActive(detailUrl)
-                val html = Net.getHtmlSmart(url, referer = Net.activeBase)
+                val html = withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) {
+                    Net.getHtmlSmart(url, referer = Net.activeBase)
+                }
                 if (html == null) {
-                    statusText.text = getString(R.string.error_generic)
-                    statusText.isFocusable = true
-                    statusText.setOnClickListener { loadDetail() }
+                    if (!NetGuard.isOnline(applicationContext)) {
+                        showWaiting("No internet connection — waiting to reconnect…")
+                    } else {
+                        showStatusError("Connection timed out — Press OK to Retry")
+                    }
                     return@launch
                 }
+                uiHandler.removeCallbacks(timeoutUpgrade)
                 renderDetail(html, url)
             } catch (e: Exception) {
                 // A bad page / timeout must never crash the detail screen.
-                statusText.text = getString(R.string.error_generic) + " (${e.message ?: e.javaClass.simpleName})"
-                statusText.isFocusable = true
-                statusText.setOnClickListener { loadDetail() }
+                if (Net.isTransientNetworkError(e) || !NetGuard.isOnline(applicationContext)) {
+                    showWaiting("No internet connection — waiting to reconnect…")
+                } else {
+                    showStatusError("Connection timed out — Press OK to Retry (${e.message ?: e.javaClass.simpleName})")
+                }
             }
         }
     }
@@ -88,7 +136,11 @@ class DetailActivity : AppCompatActivity() {
             var note: String? = null
             val playerUrl = info.iframeUrl
             if (playerUrl != null) {
-                streams = Scraper.parseStreams(pageUrl, playerUrl, referer = pageUrl)
+                // /p/<token> fetch is a network call too: keep it inside the
+                // same 20s budget (null → empty, no crash, no endless wait).
+                streams = withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) {
+                    Scraper.parseStreams(pageUrl, playerUrl, referer = pageUrl)
+                } ?: emptyList()
             }
             if (streams.isEmpty()) {
                 streams = Scraper.fallbackStreamsPublic(html)
@@ -134,5 +186,12 @@ class DetailActivity : AppCompatActivity() {
                 }
                 else -> statusText.text = note ?: getString(R.string.error_no_streams)
             }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        watcher?.stop()
+        watcher = null
+        uiHandler.removeCallbacksAndMessages(null)
     }
 }
