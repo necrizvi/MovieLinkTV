@@ -24,11 +24,12 @@ android {
 
     signingConfigs {
         release {
-            // Keystore is bundled with the project so the APK can be re-built & re-signed.
-            storeFile file("mlbd-release.keystore")
-            storePassword "mlbdtv2026"
-            keyAlias "mlbdtv"
-            keyPassword "mlbdtv2026"
+            // Signing secrets are injected via environment variables so no
+            // credentials are committed to the repository.
+            storeFile file(System.getenv("MLBD_KEYSTORE_PATH") ?: "mlbd-release.keystore")
+            storePassword System.getenv("MLBD_KEYSTORE_PASSWORD") ?: ""
+            keyAlias System.getenv("MLBD_KEY_ALIAS") ?: "mlbdtv"
+            keyPassword System.getenv("MLBD_KEY_PASSWORD") ?: ""
         }
     }
 
