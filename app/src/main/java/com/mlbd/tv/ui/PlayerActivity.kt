@@ -27,11 +27,14 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import com.mlbd.tv.R
 import com.mlbd.tv.data.Net
+import com.mlbd.tv.data.NetGuard
 import com.mlbd.tv.data.Scraper
 import com.mlbd.tv.data.StreamOption
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Built-in hardware-accelerated player (Media3/ExoPlayer, HLS + progressive).
@@ -49,11 +52,20 @@ import kotlinx.coroutines.launch
  *   double tap — silent seek ±10s (right half forward, left half back);
  *   rapid taps accumulate (+10s → +20s → +30s). Seeks NEVER show the footer.
  *
- * Stream-expiry recovery: CDN tokens rotate, so on expiration errors
- * (403/404/410/416/IO) or >12s stalled buffering the player silently
- * re-resolves a fresh tokenized URL for the SAME server via Resolver/Scraper,
- * resumes at the saved position minus 2s, and falls back to the next stream
- * option after repeated failures — never a dead error screen on the first hit.
+ * Stream-expiry & offline recovery (NEVER closes the activity):
+ *  - On playback errors (401/403/410/503 tokens, HttpDataSourceException,
+ *    BehindLiveWindowException, buffering stalls > 12s, network drop):
+ *      1. save exactPositionMs, pause, show a centered overlay
+ *         ("Refreshing stream session…" / "Reconnecting…");
+ *      2. run a bounded 20s recovery: clear stale cookies in Net, re-verify
+ *         the active mirror, re-scrape detail → iframe#mlbdHdFrame →
+ *         window.__PD2 for a fresh HLS/MP4 URL + fresh cookies;
+ *      3. re-prepare with the fresh URL + Referer/Origin headers, seek to
+ *         (exactPositionMs − 2s) and resume automatically.
+ *  - If the 20s budget expires or the network is still down: a D-pad friendly
+ *    overlay ("Stream timed out" / "No internet") with Retry Now / Exit
+ *    Player buttons; the connectivity watcher AUTO-RECOVERS the moment
+ *    internet returns. The activity itself is never force-closed.
  *
  * 1GB-RAM safety: small load control buffers (limited in-memory media),
  * bounded HTTP data source, player released on destroy.
@@ -73,9 +85,11 @@ class PlayerActivity : AppCompatActivity() {
         private const val SEEK_MS = 10_000L
         private const val OSD_AUTOHIDE_MS = 8_000L
         private const val BADGE_HOLD_MS = 800L   // silent-seek badge auto-fade
-        private const val MAX_RECOVERY_ATTEMPTS = 3   // bounded silent re-resolves
+        private const val MAX_RECOVERY_ATTEMPTS = 3   // bounded ladder per session
         private const val STALL_TIMEOUT_MS = 12_000L  // buffering watchdog
-        private const val RESUME_BACK_MS = 2_000L     // keyframe alignment
+        private const val RESUME_BACK_MS = NetGuard.RESUME_BACK_MS  // keyframe alignment (2s)
+        /** Fatal tokens: cookie/session visibly dead → full re-scrape path. */
+        private val SESSION_EXPIRED_CODES = setOf(401, 403, 410, 503)
     }
 
     private lateinit var player: ExoPlayer
@@ -90,6 +104,11 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var osdHint: TextView
     private lateinit var seekBadge: TextView
     private lateinit var statusOverlay: TextView
+    // Fatal / offline overlay (D-pad friendly: Retry Now / Exit Player)
+    private lateinit var fatalOverlay: View
+    private lateinit var fatalStatus: TextView
+    private lateinit var btnRetryNow: Button
+    private lateinit var btnExitPlayer: Button
     private lateinit var gestureDetector: GestureDetector
     private lateinit var httpFactory: DefaultHttpDataSource.Factory
 
@@ -104,10 +123,28 @@ class PlayerActivity : AppCompatActivity() {
     private var playerPage: String = ""   // relative /p/<token> player page
     private var streamIndex: Int = 0
     private var streamLabel: String = ""
-    private var resumeMs: Long = 0L       // saved position for seamless resume
-    private var recoverAttempt: Int = 0   // bounded ladder counter
-    private var recoverInFlight = false   // re-resolution coroutine running
-    private var recovering = false        // a recovery-built item is playing out
+    private var exactPositionMs: Long = 0L  // exact position at failure time
+    private var resumeMs: Long = 0L         // exactPositionMs − 2s, for re-prepare
+    private var recoverAttempt: Int = 0     // bounded ladder counter
+    private var recoverInFlight = false     // recovery coroutine running
+    private var recovering = false          // a recovery-built item is playing out
+
+    private val watcher: NetGuard.Watcher by lazy {
+        NetGuard.Watcher(this,
+            onRestored = {
+                // Internet is back: auto-resume (works both while waiting on
+                // the fatal overlay and while a first attempt is buffering).
+                if (!isFinishing) runRecovery("network restored")
+            },
+            onLost = {
+                if (!recoverInFlight && ::player.isInitialized &&
+                    player.playbackState == Player.STATE_READY) {
+                    saveExactPosition()
+                    player.pause()
+                    showTransientOverlay("Reconnecting…")
+                }
+            })
+    }
 
     private val handler = Handler(Looper.getMainLooper())
     private val autoHide = Runnable { if (!osdHasFocus()) hideOsd() }
@@ -121,7 +158,7 @@ class PlayerActivity : AppCompatActivity() {
         // expired mid-session. Treat it exactly like a playback error.
         if (::player.isInitialized && !recoverInFlight &&
             player.playbackState == Player.STATE_BUFFERING) {
-            launchRecovery("buffering stalled >${STALL_TIMEOUT_MS / 1000}s")
+            runRecovery("buffering stalled >${STALL_TIMEOUT_MS / 1000}s")
         }
     }
 
@@ -166,6 +203,18 @@ class PlayerActivity : AppCompatActivity() {
         osdHint = findViewById(R.id.osdHint)
         seekBadge = findViewById(R.id.seekBadge)
         statusOverlay = findViewById(R.id.statusOverlay)
+        fatalOverlay = findViewById(R.id.fatalOverlay)
+        fatalStatus = findViewById(R.id.fatalStatus)
+        btnRetryNow = findViewById(R.id.btnRetryNow)
+        btnExitPlayer = findViewById(R.id.btnExitPlayer)
+
+        // D-pad friendly recovery overlay buttons: NEVER auto-close here.
+        btnRetryNow.setOnClickListener {
+            hideFatalOverlay()
+            recoverAttempt = 0          // manual retry gets a fresh ladder
+            runRecovery("manual retry")
+        }
+        btnExitPlayer.setOnClickListener { finish() }
 
         httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(Net.UA)
@@ -227,10 +276,22 @@ class PlayerActivity : AppCompatActivity() {
                 handler.removeCallbacks(stallWatchdog)
                 when (state) {
                     Player.STATE_READY -> {
-                        recovering = false          // recovery item plays fine
-                        hideStatusOverlay()
+                        // The (possibly recovery-fetched) stream is healthy:
+                        // reset the ladder and clear every overlay.
+                        recovering = false
+                        recoverAttempt = 0
+                        hideTransientOverlay()
+                        hideFatalOverlay()
                     }
-                    Player.STATE_BUFFERING -> handler.postDelayed(stallWatchdog, STALL_TIMEOUT_MS)
+                    Player.STATE_BUFFERING -> {
+                        if (!recoverInFlight) showTransientOverlay("Buffering…")
+                        handler.postDelayed(stallWatchdog, STALL_TIMEOUT_MS)
+                    }
+                    else -> if (state == Player.STATE_IDLE && !recoverInFlight) {
+                        // Idle without an in-flight recovery = something tore
+                        // the source down; treat as an implicit stall.
+                        handler.postDelayed(stallWatchdog, STALL_TIMEOUT_MS)
+                    }
                 }
             }
 
@@ -255,65 +316,146 @@ class PlayerActivity : AppCompatActivity() {
 
         title = intent.getStringExtra(EXTRA_TITLE)
         playingHls = hlsUrl != null
+        watcher.start()   // connectivity watcher for the whole playback session
         play(hlsUrl ?: mp4Url!!)
     }
 
-    // ---- stream-expiry recovery --------------------------------------------
+    // ---- position bookkeeping ----------------------------------------------
 
-    /** Save the position (minus 2s for keyframe alignment) before a reload. */
-    private fun savePosition() {
-        if (::player.isInitialized) {
-            resumeMs = (player.currentPosition - RESUME_BACK_MS).coerceAtLeast(0L)
+    /** Snapshot the EXACT position now; resume target keeps a 2s rewind. */
+    private fun saveExactPosition() {
+        if (::player.isInitialized && player.playbackState != Player.STATE_IDLE) {
+            exactPositionMs = player.currentPosition
+            resumeMs = (exactPositionMs - RESUME_BACK_MS).coerceAtLeast(0L)
         }
     }
 
+    // ---- playback-error handling -------------------------------------------
+
     private fun handlePlaybackError(error: PlaybackException) {
-        if (!::player.isInitialized) { finish(); return }
-        if (recoverInFlight) return
-        savePosition()
-        // Fast path: same server, alternate URL type (HLS↔MP4) — no refetch.
-        if (!recovering) {
-            val alt = if (playingHls) mp4Url else hlsUrl
-            if (alt != null) {
-                recovering = true
-                recoverAttempt++
-                playingHls = !playingHls
-                showStatusOverlay("Stream link expired, refreshing…")
-                play(alt, resumeMs)
+        if (!::player.isInitialized || recoverInFlight) return
+        saveExactPosition()
+        try { player.pause() } catch (_: Exception) {}
+
+        // BehindLiveWindowException (live HLS gap): a plain default-position
+        // re-prepare fixes it — no re-scrape needed.
+        if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+            try {
+                showTransientOverlay("Reconnecting…")
+                player.seekToDefaultPosition()
+                player.prepare()
+                player.playWhenReady = true
                 return
-            }
+            } catch (_: Exception) { /* fall through to full recovery */ }
         }
-        launchRecovery("playback error: ${error.errorCodeName}")
+
+        // Classify: session/token death (401/403/410/503, HttpDataSource IO)
+        // vs a plain transient drop. Both go through the SAME bounded
+        // recovery; the token case additionally forces cookie clearing and
+        // a fresh /p/<token> scrape inside stepRecovery().
+        val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+            ?: findResponseCode(error)
+        runRecovery("playback error: ${error.errorCodeName}" +
+            (if (httpCode != null) " (HTTP $httpCode)" else ""))
+    }
+
+    /** Walk nested causes to find an InvalidResponseCodeException code. */
+    private fun findResponseCode(error: PlaybackException): Int? {
+        var c: Throwable? = error.cause
+        var hops = 0
+        while (c != null && hops < 6) {
+            if (c is HttpDataSource.InvalidResponseCodeException) return c.responseCode
+            c = c.cause; hops++
+        }
+        return null
     }
 
     /**
-     * Bounded silent recovery: re-resolve a fresh tokenized stream URL for the
-     * same server (falling back to the next stream option after repeated
-     * failures) and resume from the saved position. Never throws to the UI.
+     * Bounded recovery entry point. Everything below runs inside ONE strict
+     * 20-second budget (withTimeoutOrNull) so the overlay can never hang:
+     *   cookies cleared → mirror re-verified → detail → iframe#mlbdHdFrame →
+     *   window.__PD2 → fresh stream URL → re-prepare at resumeMs.
+     * On timeout / still-offline: the D-pad fatal overlay appears (Retry Now
+     * / Exit Player) and the watcher keeps auto-resuming on reconnect.
      */
-    private fun launchRecovery(reason: String) {
+    private fun runRecovery(reason: String) {
+        if (!::player.isInitialized || isFinishing) return
         if (recoverInFlight) return
-        if (recoverAttempt >= MAX_RECOVERY_ATTEMPTS) { giveUp(reason); return }
+        if (recoverAttempt >= MAX_RECOVERY_ATTEMPTS && fatalOverlay.visibility != View.VISIBLE) {
+            showFatalOverlay("Playback error: $reason — stream unavailable")
+            return
+        }
         recoverInFlight = true
         recoverAttempt++
-        showStatusOverlay("Stream link expired, refreshing…")
+        saveExactPosition()
+        showTransientOverlay(if (NetGuard.isOnline(applicationContext))
+            "Refreshing stream session…" else "Reconnecting…")
         lifecycleScope.launch {
-            val streams = try { reResolveStreams() } catch (_: Exception) { emptyList<StreamOption>() }
+            val ok: Boolean = try {
+                withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) { stepRecovery() } ?: false
+            } catch (_: Exception) { false }
             recoverInFlight = false
             if (isFinishing || !::player.isInitialized) return@launch
-            if (streams.isEmpty()) { giveUp(reason); return@launch }
 
-            val idx = if (recoverAttempt >= 2) (streamIndex + 1) % streams.size
-            else preferredIndex(streams)
-            streamIndex = idx
-            val s = streams[idx]
-            hlsUrl = s.hlsUrl
-            mp4Url = s.mp4Url
-            playingHls = s.hlsUrl != null
-            streamLabel = s.label
-            recovering = true
-            play(s.hlsUrl ?: s.mp4Url!!, resumeMs)
+            if (ok && !NetGuard.isOnline(applicationContext)) {
+                // Fresh URL in hand but the net flapped again mid-way: wait.
+                showFatalOverlay("No internet connection — waiting to reconnect…")
+            } else if (ok) {
+                val url = if (playingHls) hlsUrl else mp4Url
+                if (url == null) {
+                    showFatalOverlay("Stream timed out — no playable URL")
+                } else {
+                    hideFatalOverlay()
+                    hideTransientOverlay()
+                    updateMediaHeaders()   // fresh Referer/Origin for the new mirror
+                    play(url, resumeMs)    // re-prepare, rewind 2s, auto-resume
+                }
+            } else if (!NetGuard.isOnline(applicationContext)) {
+                showFatalOverlay("No internet connection — waiting to reconnect…")
+            } else {
+                showFatalOverlay("Stream timed out — recovery failed")
+            }
         }
+    }
+
+    /**
+     * One recovery step (must stay network-light to fit the 20s budget):
+     *  1. cheapest fix — flip HLS↔MP4 representation, no refetch;
+     *  2. full session renewal — clear stale cookies, re-verify mirror;
+     *  3. re-scrape detail → iframe#mlbdHdFrame → window.__PD2 (fresh tokens).
+     */
+    private suspend fun stepRecovery(): Boolean {
+        if (!NetGuard.isOnline(applicationContext)) return false
+
+        if (!recovering) {
+            val alt = if (playingHls) mp4Url else hlsUrl
+            if (alt != null) {
+                playingHls = !playingHls
+                return true
+            }
+        }
+
+        // Cookie + stream-token session renewal (Net: also re-resolves the
+        // mirror when the domain rotated; TTL is zeroed first so the cache
+        // is never trusted while we are healing).
+        val host = try {
+            java.net.URL(Net.absolutizeActive(if (detailUrl.isNotBlank()) detailUrl else Net.activeBase ?: "")).host
+        } catch (_: Exception) { null }
+        Net.renewSession(host)
+
+        val streams = reResolveStreams()
+        if (streams.isEmpty()) return false
+
+        val idx = if (recoverAttempt >= 2) (streamIndex + 1) % streams.size
+        else preferredIndex(streams)
+        streamIndex = idx
+        val s = streams[idx]
+        hlsUrl = s.hlsUrl
+        mp4Url = s.mp4Url
+        playingHls = s.hlsUrl != null
+        streamLabel = s.label
+        recovering = true
+        return true
     }
 
     /** Same label first (e.g. "Ep 3"), else the saved index clamped in range. */
@@ -343,19 +485,35 @@ class PlayerActivity : AppCompatActivity() {
         return streams.filter { it.hlsUrl != null || it.mp4Url != null }
     }
 
-    private fun giveUp(reason: String) {
-        hideStatusOverlay()
-        Toast.makeText(this, "Playback error: $reason — stream unavailable", Toast.LENGTH_LONG).show()
-        finish()
-    }
+    // ---- overlays ----------------------------------------------------------
 
-    private fun showStatusOverlay(text: String) {
+    /** Centered transient status ("Refreshing stream session…", "Buffering…"). */
+    private fun showTransientOverlay(text: String) {
+        if (fatalOverlay.visibility == View.VISIBLE) return
         statusOverlay.text = text
         statusOverlay.visibility = View.VISIBLE
     }
 
-    private fun hideStatusOverlay() {
+    private fun hideTransientOverlay() {
         statusOverlay.visibility = View.GONE
+    }
+
+    /**
+     * Terminal-looking but NON-closing state: D-pad navigable Retry Now /
+     * Exit Player. The connectivity watcher keeps auto-retrying, so if the
+     * internet simply returns this overlay heals itself without any input.
+     */
+    private fun showFatalOverlay(text: String) {
+        hideTransientOverlay()
+        fatalStatus.text = text
+        fatalOverlay.visibility = View.VISIBLE
+        osd.visibility = View.GONE
+        btnRetryNow.requestFocus()
+    }
+
+    private fun hideFatalOverlay() {
+        fatalOverlay.visibility = View.GONE
+        playerView.requestFocus()
     }
 
     // ---- playback ----------------------------------------------------------
@@ -372,9 +530,8 @@ class PlayerActivity : AppCompatActivity() {
             handler.removeCallbacks(uiTick)
             handler.post(uiTick)
         } catch (e: Exception) {
-            // Malformed stream URL: surface as a readable error, never crash.
-            Toast.makeText(this, "Bad stream URL: ${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
-            finish()
+            // Malformed stream URL: stay open, offer Retry / Exit — never crash.
+            showFatalOverlay("Bad stream URL: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
@@ -468,6 +625,8 @@ class PlayerActivity : AppCompatActivity() {
     // ---- D-pad -------------------------------------------------------------
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        // While the fatal overlay is up, D-pad belongs to Retry / Exit.
+        if (fatalOverlay.visibility == View.VISIBLE) return super.onKeyDown(keyCode, event)
         if (!::player.isInitialized) return super.onKeyDown(keyCode, event)
         val osdShown = osd.visibility == View.VISIBLE
         return when (keyCode) {
@@ -494,7 +653,10 @@ class PlayerActivity : AppCompatActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (osd.visibility == View.VISIBLE) hideOsd() else super.onBackPressed()
+        if (fatalOverlay.visibility == View.VISIBLE) {
+            // BACK on the fatal overlay exits the player deliberately.
+            finish()
+        } else if (osd.visibility == View.VISIBLE) hideOsd() else super.onBackPressed()
     }
 
     // ---- audio / subtitle track chooser ------------------------------------
@@ -576,6 +738,7 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        watcher.stop()
         handler.removeCallbacksAndMessages(null)
         if (::player.isInitialized) {
             playerView.player = null
