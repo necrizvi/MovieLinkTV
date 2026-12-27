@@ -13,6 +13,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.mlbd.tv.R
 import com.mlbd.tv.data.Net
+import com.mlbd.tv.data.NetGuard
 
 /**
  * Sandbox fallback player: used only when a host serves its video through a
@@ -81,6 +82,11 @@ class WebViewPlayerActivity : AppCompatActivity() {
             }
         }
         webView.loadUrl(url)
+        // Offline at open time: don't let a blank/white screen hang — surface
+        // a readable toast; the WebView's own onReceivedError stays graceful.
+        if (!NetGuard.isOnline(this)) {
+            Toast.makeText(this, "No internet connection — waiting to reconnect…", Toast.LENGTH_LONG).show()
+        }
         enterImmersive()
     }
 

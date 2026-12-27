@@ -166,6 +166,49 @@ object Net {
         if (jar is PersistingCookieJar) jar.clearFor(host)
     }
 
+    /** Drop the ENTIRE persisted jar (full session reset before re-scraping). */
+    fun clearAllCookies() {
+        val jar = cookieJar
+        if (jar is PersistingCookieJar) jar.clearAll()
+    }
+
+    /**
+     * True when [t] (or any nested cause) is a classic "internet dropped"
+     * failure. Used by every screen to route errors into the reconnecting
+     * overlay instead of a generic failure — and NEVER into a crash.
+     */
+    fun isTransientNetworkError(t: Throwable?): Boolean = when (t) {
+        null -> false
+        is java.net.UnknownHostException, is java.net.SocketTimeoutException,
+        is java.net.ConnectException, is javax.net.ssl.SSLException,
+        is java.io.IOException -> true
+        else -> isTransientNetworkError(t.cause)
+    }
+
+    /**
+     * Full cookie / stream-token session renewal used by the player and
+     * screens when a session visibly expires (401/403/410/503, challenge
+     * page, dead /p/<token>): wipes cookies, forces the Resolver TTL to zero
+     * so the mirror is RE-VERIFIED (not trusted from cache), then re-runs the
+     * resolve chain. Returns the fresh base, or null when everything is
+     * unreachable (offline). Throttled by [recoverCycle] so concurrent
+     * callers share one network round-trip.
+     */
+    suspend fun renewSession(failedHost: String?): String? {
+        val ctx = appContextRef?.get() ?: return null
+        return try {
+            if (failedHost.isNullOrBlank()) clearAllCookies() else clearCookiesFor(failedHost)
+            Resolver.expireTtl(ctx)
+            val st = Resolver.resolve(ctx, force = true)
+            if (st.source != "cache-stale") {
+                activeBase = st.activeBase
+                st.activeBase
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** Forces TLSv1.2 into the enabled protocol list (no-op on modern APIs). */
     private class Tls12SocketFactory(private val delegate: SSLSocketFactory) : SSLSocketFactory() {
         companion object {
@@ -299,6 +342,16 @@ object Net {
                 if (url.host.endsWith(host.removePrefix("."))) out.addAll(cookies)
             }
             return out
+        }
+
+        /** Drop the entire jar (session reset). */
+        @Synchronized
+        fun clearAll() {
+            ensureLoaded()
+            if (store.isNotEmpty()) {
+                store.clear()
+                persist()
+            }
         }
 
         /** Drop stored cookies bound to [host] (or its parent domain). */

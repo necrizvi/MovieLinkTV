@@ -139,6 +139,63 @@
         android:clickable="false"
         android:visibility="gone" />
 
+    <!-- Fatal / offline state: "Stream timed out" or "No internet" with
+         D-pad navigable Retry Now / Exit Player. The activity NEVER closes
+         on its own — recovery keeps retrying in the background. -->
+    <FrameLayout
+        android:id="@+id/fatalOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#CC000000"
+        android:clickable="true"
+        android:focusable="false"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:gravity="center_horizontal"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/fatalStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:text="Stream timed out"
+                android:textColor="@color/text_primary"
+                android:textSize="17sp"
+                android:focusable="false" />
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="18dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnRetryNow"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="12dp"
+                    android:background="@drawable/bg_btn"
+                    android:text="Retry Now"
+                    android:textColor="@color/text_primary"
+                    android:focusable="true" />
+
+                <Button
+                    android:id="@+id/btnExitPlayer"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:background="@drawable/bg_btn"
+                    android:text="Exit Player"
+                    android:textColor="@color/text_primary"
+                    android:focusable="true" />
+            </LinearLayout>
+        </LinearLayout>
+    </FrameLayout>
+
     <TextView
         android:id="@+id/osdHint"
         android:layout_width="wrap_content"
