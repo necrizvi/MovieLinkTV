@@ -8,6 +8,8 @@ import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.Looper
 
 /**
  * Shared offline / reconnect guard for the whole app.
@@ -23,6 +25,15 @@ import android.net.NetworkCapabilities
  *     a legacy CONNECTIVITY_ACTION broadcast receiver as belt-and-braces
  *     fallback for OEM-firmware boxes where the callback sometimes stops
  *     firing. Listeners fire on the transitions only (never duplicated).
+ *
+ * THREAD SAFETY (v1.1.10 fix): ConnectivityManager invokes NetworkCallback
+ * methods (onAvailable / onLost / onCapabilitiesChanged) on its OWN binder
+ * thread named "ConnectivityManager" — never the main thread. ExoPlayer and
+ * every Android View STRICTLY require the main thread, so the watcher
+ * dispatches every listener callback onto Handler(Looper.getMainLooper()).
+ * This is the root-cause fix for the production crash
+ * "IllegalStateException: Player is accessed on the wrong thread —
+ * current thread: 'ConnectivityManager', expected thread: 'main'".
  */
 object NetGuard {
 
@@ -63,6 +74,10 @@ object NetGuard {
         private val onLost: (() -> Unit)? = null
     ) {
         private val app = ctx.applicationContext
+
+        /** Every listener callback is delivered on the MAIN looper only. */
+        private val mainHandler = Handler(Looper.getMainLooper())
+
         private var callback: ConnectivityManager.NetworkCallback? = null
         private var receiver: BroadcastReceiver? = null
         private var wasOnline: Boolean = isOnline(app)
@@ -104,6 +119,9 @@ object NetGuard {
         fun stop() {
             if (!started) return
             started = false
+            // Drop any connectivity event still pending on the main looper:
+            // after stop() no listener may ever fire again.
+            mainHandler.removeCallbacksAndMessages(null)
             try {
                 callback?.let {
                     val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -115,8 +133,31 @@ object NetGuard {
             receiver = null
         }
 
-        /** Fire listeners exactly once per online→offline / offline→online flip. */
-        private fun notifyIfChanged() {
+        /**
+         * Fire listeners exactly once per online→offline / offline→online flip.
+         *
+         * May be CALLED from any thread (ConnectivityManager binder threads,
+         * broadcast receivers, tests) but the state evaluation and the
+         * listener dispatch ALWAYS run on the main thread:
+         *   - on the main thread the check runs inline (no post = no delay);
+         *   - off the main thread it is posted onto Handler(mainLooper).
+         * Pending posts are dropped by [stop], and the posted body re-checks
+         * [started] so an event queued before stop() can never fire after it.
+         * Internal (friend-module visible) so Robolectric tests can trigger
+         * the exact production path from a background thread.
+         */
+        internal fun notifyIfChanged() {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                evaluateAndNotify()
+            } else {
+                mainHandler.post {
+                    if (started) evaluateAndNotify()
+                }
+            }
+        }
+
+        /** Main-thread-only state evaluation + listener dispatch. */
+        private fun evaluateAndNotify() {
             val now = isOnline(app)
             val onlineBefore = wasOnline
             wasOnline = now
