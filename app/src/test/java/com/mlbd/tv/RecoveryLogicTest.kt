@@ -1,16 +1,30 @@
 package com.mlbd.tv
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import androidx.test.core.app.ApplicationProvider
 import com.mlbd.tv.data.Net
 import com.mlbd.tv.data.NetGuard
 import com.mlbd.tv.data.Scraper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetworkInfo
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
 /**
@@ -155,5 +169,177 @@ class RecoveryLogicTest {
         // 404 retries via the alternate representation, not a full re-login.
         assertFalse(404 in setOf(401, 403, 410, 503))
         assertNotNull(Net.UA)
+    }
+}
+
+/**
+ * THREAD-BOUNDARY REGRESSION TESTS (v1.1.10).
+ *
+ * Production crash (v1.1.9):
+ *   java.lang.IllegalStateException: Player is accessed on the wrong thread
+ *   current thread: 'ConnectivityManager', expected thread: 'main'
+ *   at androidx.media3.exoplayer.ExoPlayerImpl ... com.mlbd.tv.ui.PlayerActivity
+ *   at com.mlbd.tv.data.NetGuard$Watcher ...
+ *
+ * Root cause: NetGuard.Watcher fired its onRestored/onLost listeners DIRECTLY
+ * on the ConnectivityManager binder thread. The fix dispatches every listener
+ * callback onto Handler(Looper.getMainLooper()).
+ *
+ * These tests reproduce the exact failure mode: a Watcher triggered from a
+ * background HandlerThread named "ConnectivityManager" must deliver its
+ * listeners on the MAIN looper and must never throw IllegalStateException.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [21], application = MlbdApp::class)
+class NetGuardThreadDispatchTest {
+
+    private lateinit var context: Context
+    private lateinit var cm: ConnectivityManager
+    private var bgThread: HandlerThread? = null
+
+    /** Force the shadow ConnectivityManager into a concrete online state. */
+    private fun setNetworkState(connected: Boolean) {
+        shadowOf(cm).setActiveNetworkInfo(
+            ShadowNetworkInfo.newInstance(
+                if (connected) android.net.NetworkInfo.DetailedState.CONNECTED
+                else android.net.NetworkInfo.DetailedState.DISCONNECTED,
+                ConnectivityManager.TYPE_WIFI, 0, /* isAvailable = */ true,
+                /* isConnected = */ connected))
+    }
+
+    private fun startBackgroundThread(): HandlerThread =
+        HandlerThread("ConnectivityManager").also { it.start() }
+
+    /** Run [block] on a background thread and wait for it to finish. */
+    private fun runOnBackground(block: () -> Unit) {
+        val thread = startBackgroundThread()
+        bgThread = thread
+        val done = CountDownLatch(1)
+        Handler(thread.looper).post {
+            try {
+                block()
+            } finally {
+                done.countDown()
+            }
+        }
+        assertTrue("background thread did not finish in time", done.await(10, TimeUnit.SECONDS))
+    }
+
+    @Throws(Exception::class)
+    @org.junit.Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    }
+
+    @org.junit.After
+    fun tearDown() {
+        bgThread?.let { it.quitSafely() }
+        bgThread = null
+    }
+
+    @Test
+    fun `watcher fires reconnection listener on MAIN thread when triggered from ConnectivityManager thread`() {
+        // Start OFFLINE so the next change is a restore (reconnection) event.
+        setNetworkState(connected = false)
+
+        var listenerThread: Thread? = null
+        var threwInListener: Throwable? = null
+        val watcher = NetGuard.Watcher(context,
+            onRestored = {
+                listenerThread = Thread.currentThread()
+                try {
+                    // Simulate exactly what PlayerActivity's listener does:
+                    // touch state that REQUIRES the main thread. Off-main this
+                    // is where ExoPlayer threw "wrong thread" in v1.1.9.
+                    org.junit.Assert.assertSame("listener MUST run on main",
+                        Looper.getMainLooper(), Looper.myLooper())
+                } catch (t: Throwable) {
+                    threwInListener = t
+                }
+            }, onLost = null)
+
+        watcher.start()
+        setNetworkState(connected = true)
+
+        // Trigger the connectivity change EXACTLY like ConnectivityManager
+        // does: from a non-main binder thread.
+        runOnBackground { watcher.notifyIfChanged() }
+
+        // Flush the main looper so the posted dispatch runs.
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertNull("listener must never throw", threwInListener)
+        assertNotNull("reconnection listener must fire after network restore", listenerThread)
+        // The ONE invariant that matters (ExoPlayer thread affinity):
+        // the listener must run on the main LOOPER's thread. (The test
+        // method itself runs on the main thread under Robolectric, so
+        // thread-identity equality with the caller is expected here — the
+        // background-dispatch case is covered by the dedicated test below.)
+        assertEquals("listener must be dispatched onto the MAIN thread",
+            Looper.getMainLooper().thread, listenerThread)
+
+        watcher.stop()
+    }
+
+    @Test
+    fun `watcher does NOT run listener on the background caller thread`() {
+        setNetworkState(connected = false)
+        var listenerThreadName: String? = null
+        val watcher = NetGuard.Watcher(context,
+            onRestored = { listenerThreadName = Thread.currentThread().name },
+            onLost = null)
+        watcher.start()
+        setNetworkState(connected = true)
+
+        val bgName = "ConnectivityManager"
+        // Run the trigger to completion (join) so a hypothetical inline
+        // dispatch on the caller thread has ALREADY happened before we flush
+        // the main looper.
+        runOnBackground { watcher.notifyIfChanged() }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertNotNull("listener must still fire (on main)", listenerThreadName)
+        assertFalse("listener must NEVER run on the ConnectivityManager thread",
+            bgName == listenerThreadName)
+
+        watcher.stop()
+    }
+
+    @Test
+    fun `watcher call on the main thread runs listener inline without a post`() {
+        // Robolectric test methods run on the main looper thread: the watcher
+        // fast path must evaluate synchronously (no delayed dispatch).
+        setNetworkState(connected = false)
+        var fired = false
+        val watcher = NetGuard.Watcher(context,
+            onRestored = { fired = true }, onLost = null)
+        watcher.start()
+        setNetworkState(connected = true)
+
+        watcher.notifyIfChanged()   // same thread (main) → inline
+
+        assertTrue("main-thread trigger must fire the listener inline", fired)
+        watcher.stop()
+    }
+
+    @Test
+    fun `watcher stop drops pending connectivity events`() {
+        setNetworkState(connected = false)
+        var fired = false
+        val watcher = NetGuard.Watcher(context,
+            onRestored = { fired = true }, onLost = null)
+        watcher.start()
+
+        // Queue a restore event from the background thread...
+        runOnBackground {
+            setNetworkState(connected = true)
+            watcher.notifyIfChanged()
+        }
+        // ...then stop BEFORE the main looper flushes the posted dispatch.
+        watcher.stop()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse("no listener may fire after stop()", fired)
     }
 }

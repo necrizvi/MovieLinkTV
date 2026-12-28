@@ -132,16 +132,23 @@ class PlayerActivity : AppCompatActivity() {
     private val watcher: NetGuard.Watcher by lazy {
         NetGuard.Watcher(this,
             onRestored = {
-                // Internet is back: auto-resume (works both while waiting on
-                // the fatal overlay and while a first attempt is buffering).
-                if (!isFinishing) runRecovery("network restored")
+                // NetGuard already dispatches onto the main thread; this
+                // runOnUiThread wrapper is the defensive second guard so the
+                // recovery path can NEVER touch ExoPlayer off the main thread
+                // (see "Player is accessed on the wrong thread" v1.1.9 crash).
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) runRecovery("network restored")
+                }
             },
             onLost = {
-                if (!recoverInFlight && ::player.isInitialized &&
-                    player.playbackState == Player.STATE_READY) {
-                    saveExactPosition()
-                    player.pause()
-                    showTransientOverlay("Reconnecting…")
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || recoverInFlight ||
+                        !this@PlayerActivity::player.isInitialized) return@runOnUiThread
+                    if (player.playbackState == Player.STATE_READY) {
+                        saveExactPosition()
+                        player.pause()
+                        showTransientOverlay("Reconnecting…")
+                    }
                 }
             })
     }
@@ -156,15 +163,40 @@ class PlayerActivity : AppCompatActivity() {
     private val stallWatchdog = Runnable {
         // Buffering for > STALL_TIMEOUT_MS usually means the tokenized URL
         // expired mid-session. Treat it exactly like a playback error.
-        if (::player.isInitialized && !recoverInFlight &&
-            player.playbackState == Player.STATE_BUFFERING) {
-            runRecovery("buffering stalled >${STALL_TIMEOUT_MS / 1000}s")
+        // onPlayerThread = defensive main-thread guard (watchdog is posted on
+        // the main handler already, but never trust it blindly).
+        onPlayerThread {
+            if (!recoverInFlight && player.playbackState == Player.STATE_BUFFERING) {
+                runRecovery("buffering stalled >${STALL_TIMEOUT_MS / 1000}s")
+            }
+        }
+    }
+
+    /**
+     * DEFENSIVE THREAD GUARD for every ExoPlayer interaction.
+     *
+     * ExoPlayer throws "IllegalStateException: Player is accessed on the
+     * wrong thread" when touched off the application (main) looper — the
+     * exact v1.1.9 production crash seen from NetGuard's ConnectivityManager
+     * callbacks. Every player entry point routes through this helper:
+     *   - re-dispatches onto the main looper when called from a background
+     *     thread (ConnectivityManager callbacks, broadcast receivers, tests);
+     *   - no-ops when the activity is finishing/destroyed or the player has
+     *     been released (prevents use-after-release on teardown races).
+     */
+    private fun onPlayerThread(block: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (this::player.isInitialized) block()
+        } else {
+            handler.post { onPlayerThread(block) }
         }
     }
 
     private val uiTick = object : Runnable {
         override fun run() {
-            if (!this@PlayerActivity::player.isInitialized) return
+            if (isFinishing || isDestroyed ||
+                !this@PlayerActivity::player.isInitialized) return
             val dur = player.duration
             val pos = player.currentPosition
             if (dur > 0) {
@@ -324,7 +356,8 @@ class PlayerActivity : AppCompatActivity() {
 
     /** Snapshot the EXACT position now; resume target keeps a 2s rewind. */
     private fun saveExactPosition() {
-        if (::player.isInitialized && player.playbackState != Player.STATE_IDLE) {
+        if (isFinishing || isDestroyed) return
+        if (this::player.isInitialized && player.playbackState != Player.STATE_IDLE) {
             exactPositionMs = player.currentPosition
             resumeMs = (exactPositionMs - RESUME_BACK_MS).coerceAtLeast(0L)
         }
@@ -333,7 +366,11 @@ class PlayerActivity : AppCompatActivity() {
     // ---- playback-error handling -------------------------------------------
 
     private fun handlePlaybackError(error: PlaybackException) {
-        if (!::player.isInitialized || recoverInFlight) return
+        // Media3 delivers listener callbacks on the application (main)
+        // looper; the guards below keep that contract airtight even if a
+        // future caller violates it, and stop teardown-race touches.
+        if (isFinishing || isDestroyed) return
+        if (!this::player.isInitialized || recoverInFlight) return
         saveExactPosition()
         try { player.pause() } catch (_: Exception) {}
 
@@ -379,7 +416,7 @@ class PlayerActivity : AppCompatActivity() {
      * / Exit Player) and the watcher keeps auto-resuming on reconnect.
      */
     private fun runRecovery(reason: String) {
-        if (!::player.isInitialized || isFinishing) return
+        if (!this::player.isInitialized || isFinishing || isDestroyed) return
         if (recoverInFlight) return
         if (recoverAttempt >= MAX_RECOVERY_ATTEMPTS && fatalOverlay.visibility != View.VISIBLE) {
             showFatalOverlay("Playback error: $reason — stream unavailable")
