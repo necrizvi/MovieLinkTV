@@ -1,6 +1,7 @@
 package com.mlbd.tv
 
 import android.content.Context
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.os.Handler
 import android.os.HandlerThread
@@ -9,6 +10,10 @@ import androidx.test.core.app.ApplicationProvider
 import com.mlbd.tv.data.Net
 import com.mlbd.tv.data.NetGuard
 import com.mlbd.tv.data.Scraper
+import com.mlbd.tv.data.StreamOption
+import com.mlbd.tv.ui.DetailActivity
+import com.mlbd.tv.ui.PlayerActivity
+import com.mlbd.tv.ui.WebViewPlayerActivity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -16,6 +21,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
@@ -341,5 +347,95 @@ class NetGuardThreadDispatchTest {
         shadowOf(Looper.getMainLooper()).idle()
 
         assertFalse("no listener may fire after stop()", fired)
+    }
+}
+
+/**
+ * D-PAD OK LAUNCH CONTRACT TESTS (v1.1.14).
+ *
+ * The remote OK bug class: a detail item whose stream URL is empty/relative
+ * or whose rows are unfocusable silently swallows the OK press. These tests
+ * pin the three contracts that make OK always work:
+ *   1. Scraper.parsePd2Streams only forwards ABSOLUTE, playable URLs —
+ *      relative/dead URLs are dropped before they can reach the player.
+ *   2. DetailActivity.playerIntent carries the FULL handoff (title, urls,
+ *      relative detail + player-page paths, index, label) so PlayerActivity
+ *      can always re-resolve expired tokens.
+ *   3. A PlayerActivity launched without direct URLs falls back to the
+ *      sandboxed web player (never a silent finish doing nothing).
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [21], application = MlbdApp::class)
+class DpadLaunchContractTest {
+
+    @Test
+    fun `pd2 parser yields absolute playable streams and drops dead urls`() {
+        val html = "<html><script>window.__PD2 = " +
+            "{\"master\":\"https://v9.movielinkbd.com/h/master.m3u8?tok=1\"," +
+            "\"episodes\":[" +
+            "{\"number\":1,\"label\":\"Ep 1\",\"master\":\"https://v9.movielinkbd.com/e1.m3u8\",\"mp4\":\"\"}," +
+            "{\"number\":2,\"label\":\"Ep 2\",\"master\":\"\",\"mp4\":\"https://v9.movielinkbd.com/e2.mp4\"}," +
+            "{\"number\":3,\"label\":\"Ep 3\",\"master\":\"/relative/nope.m3u8\",\"mp4\":\"\"}" +
+            "]};</script></html>"
+        val streams = Scraper.parsePd2Streams(html)
+        assertEquals(3, streams.size)
+        assertEquals("Auto Quality (HLS)", streams[0].label)
+        assertTrue(streams[0].hlsUrl!!.startsWith("https://"))
+        assertEquals("Ep 1", streams[1].label)
+        assertNotNull(streams[1].hlsUrl)
+        assertEquals("Ep 2", streams[2].label)
+        assertNotNull(streams[2].mp4Url)
+        // Ep 3 carried ONLY relative urls: dropped — it must never become a
+        // dead row that swallows the OK press.
+        assertFalse(streams.any { it.label == "Ep 3" })
+        streams.forEach { assertTrue("every forwarded stream must be playable",
+            it.hlsUrl != null || it.mp4Url != null) }
+    }
+
+    @Test
+    fun `notready pd2 yields placeholder which detail routes to web fallback`() {
+        val html = "<script>window.__PD2 = {\"notready\":1};</script>"
+        val streams = Scraper.parsePd2Streams(html)
+        assertEquals(1, streams.size)
+        assertNull(streams[0].hlsUrl)
+        assertNull(streams[0].mp4Url)
+        // DetailActivity filters to playable rows: this placeholder yields an
+        // EMPTY playable list → the web-player fallback must engage instead.
+        val playable = streams.filter { it.hlsUrl != null || it.mp4Url != null }
+        assertTrue(playable.isEmpty())
+    }
+
+    @Test
+    fun `playerIntent carries the full resolution handoff`() {
+        val ctx = ApplicationProvider.getApplicationContext<MlbdApp>()
+        val s = StreamOption("Ep 3",
+            "https://v9.movielinkbd.com/e3.m3u8", "https://v9.movielinkbd.com/e3.mp4")
+        val intent = DetailActivity.playerIntent(ctx, "Test Series", s, 2, "/series/test", "/p/tok9")
+        assertEquals(PlayerActivity::class.java.name, intent.component?.className)
+        assertEquals("Test Series", intent.getStringExtra(PlayerActivity.EXTRA_TITLE))
+        assertEquals("https://v9.movielinkbd.com/e3.m3u8", intent.getStringExtra(PlayerActivity.EXTRA_HLS))
+        assertEquals("https://v9.movielinkbd.com/e3.mp4", intent.getStringExtra(PlayerActivity.EXTRA_MP4))
+        assertEquals("/series/test", intent.getStringExtra(PlayerActivity.EXTRA_DETAIL_URL))
+        assertEquals("/p/tok9", intent.getStringExtra(PlayerActivity.EXTRA_PLAYER_PAGE))
+        assertEquals(2, intent.getIntExtra(PlayerActivity.EXTRA_STREAM_INDEX, -1))
+        assertEquals("Ep 3", intent.getStringExtra(PlayerActivity.EXTRA_STREAM_LABEL))
+    }
+
+    @Test
+    fun `player launch without urls falls back to web player page`() {
+        val ctx = ApplicationProvider.getApplicationContext<MlbdApp>()
+        val intent = Intent(ctx, PlayerActivity::class.java)
+            .putExtra(PlayerActivity.EXTRA_TITLE, "Test")
+            .putExtra(PlayerActivity.EXTRA_PLAYER_PAGE, "/p/tok7")
+        val pc = Robolectric.buildActivity(PlayerActivity::class.java, intent)
+        pc.setup()
+        shadowOf(Looper.getMainLooper()).idle()
+        // No direct stream + a known player page: sandbox web player launch
+        // with a toast — never a silent dead end.
+        val launched = shadowOf(pc.get()).nextStartedActivity
+        assertEquals(WebViewPlayerActivity::class.java.name, launched.component?.className)
+        assertTrue(launched.getStringExtra(WebViewPlayerActivity.EXTRA_URL)!!.endsWith("/p/tok7"))
+        assertTrue(pc.get().isFinishing)
+        pc.destroy()
     }
 }
