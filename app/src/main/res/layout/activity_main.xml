@@ -20,12 +20,17 @@
         <TextView
             android:id="@+id/brand"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_height="34dp"
+            android:gravity="center"
+            android:paddingLeft="14dp"
+            android:paddingRight="14dp"
             android:text="MovieLinkBD"
             android:textColor="@color/accent_green"
-            android:textSize="20sp"
+            android:textSize="18sp"
             android:textStyle="bold"
-            android:focusable="false" />
+            android:background="@drawable/bg_pill"
+            android:focusable="true"
+            android:clickable="true" />
 
         <EditText
             android:id="@+id/searchBox"

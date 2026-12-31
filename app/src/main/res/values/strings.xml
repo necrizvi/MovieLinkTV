@@ -7,6 +7,7 @@
     <string name="error_generic">Something went wrong. Press OK to retry.</string>
     <string name="error_network">Network error — falling back to mirrors…</string>
     <string name="error_no_streams">No playable streams found for this title.</string>
+    <string name="no_direct_stream">No direct stream — opening web player…</string>
     <string name="next_page">Next Page ▶</string>
     <string name="prev_page">◀ Prev Page</string>
     <string name="server_dialog_title">Server / Domain</string>

@@ -6,7 +6,8 @@
     android:orientation="vertical"
     android:layout_margin="6dp"
     android:background="@drawable/bg_card"
-    android:focusable="true">
+    android:focusable="true"
+    android:clickable="true">
 
     <FrameLayout
         android:layout_width="match_parent"

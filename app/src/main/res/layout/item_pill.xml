@@ -10,4 +10,5 @@
     android:paddingRight="16dp"
     android:textColor="@color/text_primary"
     android:textSize="13sp"
-    android:focusable="true" />
+    android:focusable="true"
+    android:clickable="true" />

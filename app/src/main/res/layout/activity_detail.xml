@@ -59,6 +59,22 @@
             android:textColor="@color/text_muted"
             android:textSize="13sp" />
 
+        <!-- Primary D-pad Play action: auto-focused on load so one OK press
+             starts playback (or opens the web-player fallback). -->
+        <Button
+            android:id="@+id/btnPlay"
+            android:layout_width="wrap_content"
+            android:layout_height="46dp"
+            android:layout_marginTop="14dp"
+            android:background="@drawable/bg_btn"
+            android:text="@string/play"
+            android:textColor="@color/accent_green"
+            android:textSize="15sp"
+            android:textStyle="bold"
+            android:focusable="true"
+            android:clickable="true"
+            android:visibility="gone" />
+
         <TextView
             android:id="@+id/streamsHeader"
             android:layout_width="wrap_content"
