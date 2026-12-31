@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Thin cyan buffering ring on a transparent background (the video frame
+     stays visible behind it). Driven by ProgressBar's indeterminate level
+     animation; Android 5+ safe (no private attrs). -->
+<rotate xmlns:android="http://schemas.android.com/apk/res/android"
+    android:fromDegrees="0"
+    android:toDegrees="360"
+    android:pivotX="50%"
+    android:pivotY="50%">
+    <shape
+        android:shape="ring"
+        android:innerRadiusRatio="3.0"
+        android:thicknessRatio="22.0"
+        android:useLevel="false">
+        <gradient
+            android:type="sweep"
+            android:startColor="#0037D9EE"
+            android:centerColor="#FF37D9EE"
+            android:endColor="#0037D9EE"
+            android:useLevel="false" />
+    </shape>
+</rotate>
