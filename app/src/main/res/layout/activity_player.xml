@@ -339,7 +339,7 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:background="#33111161D"
+                android:background="#3311161D"
                 android:padding="14dp"
                 android:text="EPISODES"
                 android:textColor="#37D9EE"
@@ -395,8 +395,6 @@
         android:textColor="#EAF2FA"
         android:textSize="15sp"
         android:visibility="gone" />
-
-    <!-- Stream-expiry recovery status pill (inside bufferingBox, non-focusable). -->
 
     <!-- Fatal / offline state: "Stream timed out" or "No internet" with
          D-pad navigable Retry Now / Exit Player. The activity NEVER closes

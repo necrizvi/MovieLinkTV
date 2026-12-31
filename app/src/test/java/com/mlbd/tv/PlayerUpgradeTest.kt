@@ -1,6 +1,5 @@
 package com.mlbd.tv
 
-import com.mlbd.tv.data.MlbdApp
 import com.mlbd.tv.data.Net
 import com.mlbd.tv.data.Playlist
 import com.mlbd.tv.data.PlaylistData
