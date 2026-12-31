@@ -14,8 +14,10 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import coil.load
 import com.mlbd.tv.R
+import com.mlbd.tv.data.DlCodec
 import com.mlbd.tv.data.Net
 import com.mlbd.tv.data.NetGuard
+import com.mlbd.tv.data.Resolver
 import com.mlbd.tv.data.Scraper
 import com.mlbd.tv.data.StreamOption
 import kotlinx.coroutines.launch
@@ -181,6 +183,38 @@ class DetailActivity : AppCompatActivity() {
         startActivity(playerIntent(this, resolvedTitle, s, idx, detailUrl, playerPagePath))
     }
 
+    /**
+     * v1.1.15 Direct Download-Link fallback: a row whose only URL is a
+     * decoded download/gateway link is resolved to a DIRECT video URL here
+     * (bounded by the shared 20s budget, with a spinner on the status line),
+     * then handed to PlayerActivity like any other stream. On failure the
+     * web player remains the last resort — the OK press never dies silently.
+     */
+    private fun launchDownloadSource(s: StreamOption) {
+        val dlUrl = s.downloadUrl ?: return launchStream(s)
+        showWaiting("Resolving download source…")
+        lifecycleScope.launch {
+            val referer = Net.absolutizeActive(detailUrl)
+            val resolved = withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) {
+                Resolver.resolveDownloadStream(
+                    com.mlbd.tv.data.DownloadLink(s.label, null, null, null, dlUrl), referer)
+            }
+            if (resolved != null) {
+                statusText.visibility = View.GONE
+                val idx = streams.indexOf(s).coerceAtLeast(0)
+                startActivity(playerIntent(this@DetailActivity, resolvedTitle, resolved,
+                    idx, detailUrl, playerPagePath))
+            } else {
+                showStatusError("Download source unavailable — Press OK to Retry")
+            }
+        }
+    }
+
+    private fun onStreamClicked(s: StreamOption) {
+        if (s.downloadUrl != null && s.hlsUrl == null && s.mp4Url == null) launchDownloadSource(s)
+        else launchStream(s)
+    }
+
     /** Sandbox WebView fallback when no direct stream could be extracted. */
     private fun openWebPlayer() {
         val path = playerPagePath ?: return
@@ -231,10 +265,25 @@ class DetailActivity : AppCompatActivity() {
         }
         if (raw.isEmpty()) raw = Scraper.fallbackStreamsPublic(html)
 
+        // v1.1.15 AUTOMATIC DOWNLOAD-LINK FALLBACK: when the online player is
+        // unavailable (no iframe#mlbdHdFrame), disabled ("অনলাইন স্ট্রিমিং
+        // সাময়িকভাবে বন্ধ" maintenance notice), or extraction failed, the
+        // decoded episode/movie download buttons become playable rows. The
+        // user can also ALWAYS reach them for manual 720p/1080p selection.
+        val dlLinks = DlCodec.parseDownloadLinks(html)
+        if (raw.isEmpty() && dlLinks.isNotEmpty()) {
+            // Automatic fallback: player unavailable/disabled/failed.
+            raw = dlLinks.map { StreamOption(it.label, null, null, downloadUrl = it.url) }
+        } else if (raw.isNotEmpty() && dlLinks.isNotEmpty()) {
+            // Manual source picker: offer up to 12 download rows after the
+            // normal stream rows (720p/1080p selection from DetailActivity).
+            raw = raw + dlLinks.take(12).map { StreamOption(it.label, null, null, downloadUrl = it.url) }
+        }
+
         // Only rows carrying a REAL url may render — the "Not ready yet" /
         // "Open web player" placeholders (null urls) must never become dead,
         // unfocusable list rows that swallow the OK press.
-        streams = raw.filter { it.hlsUrl != null || it.mp4Url != null }
+        streams = raw.filter { it.hlsUrl != null || it.mp4Url != null || it.downloadUrl != null }
         if (streams.isEmpty() && playerUrl == null) {
             note = getString(R.string.error_no_streams) + " (no player found on this page)"
         }
@@ -252,8 +301,8 @@ class DetailActivity : AppCompatActivity() {
                 // stream immediately; rows handle their own D-pad OK.
                 btnPlay.visibility = View.VISIBLE
                 btnPlay.text = "▶  Play"
-                btnPlay.setOnClickListener { launchStream(streams[0]) }
-                streamList.adapter = StreamsAdapter(streams) { s -> launchStream(s) }
+                btnPlay.setOnClickListener { onStreamClicked(streams[0]) }
+                streamList.adapter = StreamsAdapter(streams) { s -> onStreamClicked(s) }
                 // D-pad contract: the primary button owns focus first (one OK
                 // press plays), the first playable row is focused as backup.
                 btnPlay.requestFocus()
