@@ -308,7 +308,17 @@ object Scraper {
         val pageUrl = Net.absolutizeActive(playerPageUrl)
         val html = Net.getHtmlSmart(pageUrl, referer = referer) ?: return emptyList()
         if (html.contains("Just a moment")) return emptyList()
+        return parsePd2Streams(html)
+    }
 
+    /**
+     * PURE (network-free) window.__PD2 → StreamOption parser. Every URL must
+     * be ABSOLUTE http(s) — a relative or empty URL would hand ExoPlayer a
+     * dead stream, so it is dropped here instead of silently failing at play
+     * time (the "OK pressed nothing" class of bug). Falls back to the
+     * direct-URL scan when the JSON block is missing or malformed.
+     */
+    fun parsePd2Streams(html: String): List<StreamOption> {
         val m = Regex("""window\.__PD2\s*=\s*(\{.*?\})\s*;</script>""", RegexOption.DOT_MATCHES_ALL)
             .find(html) ?: return fallbackStreams(html)
         val json = try { JSONObject(m.groupValues[1]) } catch (_: Exception) { return fallbackStreams(html) }
