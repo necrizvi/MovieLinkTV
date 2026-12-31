@@ -198,9 +198,12 @@ class StreamsAdapter(
             s.hlsUrl != null && s.mp4Url != null -> "HLS+MP4"
             s.hlsUrl != null -> "HLS"
             s.mp4Url != null -> "MP4"
+            s.downloadUrl != null -> "DL"     // download-source row, resolved on OK
             else -> "WEB"
         }
-        val playable = s.hlsUrl != null || s.mp4Url != null
+        // Download-source rows (v1.1.15) are selectable: the URL is a decoded
+        // gateway link that DetailActivity resolves to a direct video on OK.
+        val playable = s.hlsUrl != null || s.mp4Url != null || s.downloadUrl != null
         val selectable = playable || allowDisabledClick
         h.itemView.setOnClickListener { if (selectable) onClick(s) }
         // Disabled rows are skipped by D-pad focus search — a URL-less row
