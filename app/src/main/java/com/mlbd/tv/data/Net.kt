@@ -256,7 +256,7 @@ object Net {
 
         @Throws(IOException::class)
         override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
-            patch(delegate.createSocket(host, port, localPort, localPort))
+            patch(delegate.createSocket(host, port, localHost, localPort))
 
         @Throws(IOException::class)
         override fun createSocket(host: InetAddress, port: Int): Socket =
