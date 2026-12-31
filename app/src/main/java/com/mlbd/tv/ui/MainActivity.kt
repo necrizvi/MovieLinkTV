@@ -197,6 +197,7 @@ class MainActivity : AppCompatActivity() {
         fun bind(card: MediaCard) {
             CardsAdapter.bindView(v, card)
             v.setOnClickListener { openDetail(card) }
+            dpadOkClick(v, true) { openDetail(card) }   // OK opens the title
         }
     }
 
@@ -258,6 +259,7 @@ class MainActivity : AppCompatActivity() {
                         isFocusable = true
                         isFocusableInTouchMode = true
                         setOnClickListener { jumpToPage(page) }
+                        dpadOkClick(this, true) { jumpToPage(page) }
                     } else {
                         isFocusable = false   // the "…" separator is never focusable
                     }
@@ -347,6 +349,14 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<View>(R.id.btnServer).setOnClickListener { ServerDialog.show(this) { fullReload() } }
         findViewById<View>(R.id.btnSearch).setOnClickListener { doSearch() }
+
+        // Top-left brand = HOME: focusable + OK resets to the default rails
+        // (clears the active category / search filter, back to page 1).
+        val brand = findViewById<TextView>(R.id.brand)
+        brand.isFocusable = true
+        brand.isClickable = true
+        brand.setOnClickListener { goHome() }
+        dpadOkClick(brand, true) { goHome() }
         searchBox.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) { doSearch(); true } else false
         }
@@ -385,6 +395,37 @@ class MainActivity : AppCompatActivity() {
             .putExtra(DetailActivity.EXTRA_URL, card.href)
             .putExtra(DetailActivity.EXTRA_TITLE, card.title)
             .putExtra(DetailActivity.EXTRA_POSTER, card.poster))
+    }
+
+    /**
+     * D-pad focus target after every content load: the FIRST focusable item
+     * of the content list (rail card / grid card / pagination). Focusing the
+     * search EditText instead would pop the on-screen keyboard on the first
+     * OK press — never what a TV user wants.
+     */
+    private fun focusFirstContent() {
+        contentList.post {
+            if (isFinishing || isDestroyed) return@post
+            for (i in 0 until contentList.childCount) {
+                val target = firstFocusableIn(contentList.getChildAt(i))
+                if (target != null) {
+                    target.requestFocus()
+                    return@post
+                }
+            }
+            contentList.requestFocus()
+        }
+    }
+
+    /** Deepest-first focusable+enabled descendant (cards over containers). */
+    private fun firstFocusableIn(v: View?): View? {
+        if (v == null || v.visibility != View.VISIBLE) return null
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                firstFocusableIn(v.getChildAt(i))?.let { return it }
+            }
+        }
+        return if (v.isFocusable && v.isEnabled) v else null
     }
 
     private fun openCatalog(title: String, url: String) {
@@ -458,7 +499,11 @@ class MainActivity : AppCompatActivity() {
         if (home != null) {
             rows.clear(); rows.addAll(home); contentAdapter.notifyDataSetChanged()
             catalogTitle = ""; cards.clear(); pageInfo = null; catalogPath = null
+            retryAction = null
+            uiHandler.removeCallbacks(waitingUpgrade)
+            hideStatus()
             contentList.scrollToPosition(0)
+            focusFirstContent()
         } else {
             fullReload()
         }
@@ -548,13 +593,17 @@ class MainActivity : AppCompatActivity() {
                 rows.clear(); rows.addAll(home)
                 contentAdapter.notifyDataSetChanged()
                 pillsRow.adapter = PillsAdapter(pills) { c ->
-                    if (c.href.isNotBlank()) openCatalog(c.label, c.href)
+                    // The Home pill (blank href or "/") must RESET to the
+                    // default rails — pressing OK on it never does nothing.
+                    if (c.label.equals("Home", ignoreCase = true) || c.href == "/") goHome()
+                    else if (c.href.isNotBlank()) openCatalog(c.label, c.href)
+                    else goHome()
                 }
                 retryAction = null
                 uiHandler.removeCallbacks(waitingUpgrade)
                 hideStatus()
                 loading = false
-                searchBox.requestFocus()
+                focusFirstContent()
             } catch (e: Exception) {
                 // Startup must never crash: route ANY throwable (offline,
                 // timeout, parse bomb) into the retryable waiting state.
