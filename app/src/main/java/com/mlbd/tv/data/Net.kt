@@ -46,6 +46,10 @@ import javax.net.ssl.X509TrustManager
  *   4. Persistent cookie jar (SharedPreferences) so Cloudflare/edge cookies
  *      survive process restarts.
  *   5. Browser UA + Referer headers so challenge/edge layers serve the page.
+ *   6. v1.1.12: Media3 playback shares THIS client via OkHttpDataSource —
+ *      every HLS segment (.m3u8/.ts) and MP4 range request carries the same
+ *      cookie jar / UA / TLS stack, and any Set-Cookie returned mid-stream
+ *      is captured back into the jar LIVE (see mediaHeaders()).
  */
 object Net {
     const val UA =
@@ -105,6 +109,30 @@ object Net {
 
     private fun hostOf(url: String): String =
         try { java.net.URL(url).host } catch (_: Exception) { "" }
+
+    /**
+     * Headers Media3's OkHttpDataSource must send on EVERY media request
+     * (HLS .m3u8/.ts segments and MP4 range requests): browser UA, Referer
+     * (the detail page when known) and Origin (the active mirror). Cookies
+     * are injected per-request by the shared CookieJar on [client]; any
+     * Set-Cookie returned mid-stream is captured back into the jar
+     * automatically (PersistingCookieJar.saveFromResponse).
+     */
+    fun mediaHeaders(detailUrl: String?): Map<String, String> {
+        val out = HashMap<String, String>()
+        out["User-Agent"] = UA
+        val base = activeBase
+        if (base != null) {
+            try {
+                val u = java.net.URL(base)
+                out["Origin"] = u.protocol + "://" + u.host
+            } catch (_: Exception) {
+                // no Origin without a parseable base
+            }
+            out["Referer"] = if (!detailUrl.isNullOrBlank()) absolutizeActive(detailUrl) else base
+        }
+        return out
+    }
 
     /** Cloudflare challenge / block page marker. */
     fun isChallengeBody(html: String): Boolean =
@@ -228,7 +256,7 @@ object Net {
 
         @Throws(IOException::class)
         override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
-            patch(delegate.createSocket(host, port, localHost, localPort))
+            patch(delegate.createSocket(host, port, localPort, localPort))
 
         @Throws(IOException::class)
         override fun createSocket(host: InetAddress, port: Int): Socket =
@@ -365,7 +393,8 @@ object Net {
         }
     }
 
-    private val cookieJar: CookieJar by lazy {
+    /** Shared with Media3 playback (OkHttpDataSource) so cookies stay LIVE mid-stream. */
+    val cookieJar: CookieJar by lazy {
         val ctx = appContextRef?.get()
         if (ctx != null) {
             try {
