@@ -13,6 +13,8 @@ import coil.load
 import com.mlbd.tv.R
 import com.mlbd.tv.data.Net
 import com.mlbd.tv.data.NetGuard
+import com.mlbd.tv.data.Playlist
+import com.mlbd.tv.data.PlaylistData
 import com.mlbd.tv.data.Resolver
 import com.mlbd.tv.data.Scraper
 import kotlinx.coroutines.launch
@@ -21,6 +23,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 /**
  * Detail screen: meta + "Watch Online" stream list parsed from the embedded
  * /p/<token> player page (window.__PD2 JSON → per-episode HLS/MP4 options).
+ *
+ * v1.1.12: the COMPLETE ordered episode playlist (EP 1 … EP 118+ / NEW, with
+ * quality variants, audio-language tags and subtitle tracks) is extracted
+ * here and handed to PlayerActivity WHOLE via EXTRA_PLAYLIST_JSON, so episode
+ * switching happens inside the player and never bounces back to this screen.
  *
  * Offline resilience: the whole detail fetch + player-page scrape is bounded
  * by the shared 20s budget; failures route to a reconnecting status line with
@@ -131,61 +138,83 @@ class DetailActivity : AppCompatActivity() {
 
     private suspend fun renderDetail(html: String, pageUrl: String) {
         val info = Scraper.parseDetail(html, pageUrl)
+        val playerUrl = info.iframeUrl
 
-            var streams = emptyList<com.mlbd.tv.data.StreamOption>()
-            var note: String? = null
-            val playerUrl = info.iframeUrl
+        // v1.1.12: the COMPLETE ordered episode list comes from the /p/<token>
+        // page's window.__PD2 (EP 1 … EP 118+, quality variants, audio tags,
+        // subtitle tracks). It is handed to PlayerActivity whole so users can
+        // switch episodes without ever leaving the player.
+        var playlist: PlaylistData = if (playerUrl != null) {
+            withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) {
+                Playlist.fetch(pageUrl, playerUrl, referer = pageUrl)
+            } ?: PlaylistData(emptyList())
+        } else {
+            PlaylistData(emptyList())
+        }
+
+        var streams = emptyList<com.mlbd.tv.data.StreamOption>()
+        var note: String? = null
+
+        if (playlist.episodes.isEmpty() && playlist.masterUrl == null) {
+            // __PD2 missing/empty: legacy per-episode scrape + direct-URL fallback.
             if (playerUrl != null) {
-                // /p/<token> fetch is a network call too: keep it inside the
-                // same 20s budget (null → empty, no crash, no endless wait).
                 streams = withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) {
                     Scraper.parseStreams(pageUrl, playerUrl, referer = pageUrl)
                 } ?: emptyList()
             }
+            if (streams.isEmpty()) streams = Scraper.fallbackStreamsPublic(html)
             if (streams.isEmpty()) {
-                streams = Scraper.fallbackStreamsPublic(html)
-                if (streams.isEmpty()) note = getString(R.string.error_no_streams) +
+                note = getString(R.string.error_no_streams) +
                     (if (playerUrl == null) " (no player found on this page)" else "")
+            } else {
+                playlist = Playlist.fromStreams(streams)
             }
+        } else {
+            streams = playlist.toStreamOptions()
+        }
 
-            findViewById<TextView>(R.id.detailMeta).text =
-                (info.meta.joinToString(" · ").ifBlank { "" } + "\n" + info.description.orEmpty()).trim()
+        findViewById<TextView>(R.id.detailMeta).text =
+            (info.meta.joinToString(" · ").ifBlank { "" } + "\n" + info.description.orEmpty()).trim()
 
-            statusText.visibility = View.GONE
-            when {
-                streams.isNotEmpty() -> {
-                    // Fresh tokenized URLs are resolved right now, at click
-                    // time — but the player ALSO gets the relative detail +
-                    // player-page paths and the chosen index so it can
-                    // silently re-resolve everything if tokens expire
-                    // mid-playback.
-                    streamList.adapter = StreamsAdapter(streams) { s ->
-                        val idx = streams.indexOf(s)
-                        startActivity(Intent(this@DetailActivity, PlayerActivity::class.java)
-                            .putExtra(PlayerActivity.EXTRA_TITLE, info.title)
-                            .putExtra(PlayerActivity.EXTRA_HLS, s.hlsUrl)
-                            .putExtra(PlayerActivity.EXTRA_MP4, s.mp4Url)
-                            .putExtra(PlayerActivity.EXTRA_DETAIL_URL, detailUrl)
-                            .putExtra(PlayerActivity.EXTRA_PLAYER_PAGE, playerUrl ?: "")
-                            .putExtra(PlayerActivity.EXTRA_STREAM_INDEX, idx)
-                            .putExtra(PlayerActivity.EXTRA_STREAM_LABEL, s.label))
-                    }
-                    streamList.post { streamList.requestFocus() }
+        statusText.visibility = View.GONE
+        when {
+            streams.isNotEmpty() -> {
+                // Fresh tokenized URLs are resolved right now, at click time —
+                // but the player ALSO gets the full playlist JSON + the active
+                // index (+ the relative detail/player-page paths) so it can
+                // switch episodes in-place and silently re-resolve everything
+                // if tokens expire mid-playback.
+                streamList.adapter = StreamsAdapter(streams) { s ->
+                    val idx = streams.indexOf(s)
+                    val (epIdx, preferMaster) = Playlist.activeIndexFor(idx, playlist)
+                    startActivity(Intent(this@DetailActivity, PlayerActivity::class.java)
+                        .putExtra(PlayerActivity.EXTRA_TITLE, info.title)
+                        .putExtra(PlayerActivity.EXTRA_HLS, s.hlsUrl)
+                        .putExtra(PlayerActivity.EXTRA_MP4, s.mp4Url)
+                        .putExtra(PlayerActivity.EXTRA_DETAIL_URL, detailUrl)
+                        .putExtra(PlayerActivity.EXTRA_PLAYER_PAGE, playerUrl ?: "")
+                        .putExtra(PlayerActivity.EXTRA_STREAM_INDEX, idx)
+                        .putExtra(PlayerActivity.EXTRA_STREAM_LABEL, s.label)
+                        .putExtra(PlayerActivity.EXTRA_PLAYLIST_JSON, Playlist.toJson(playlist, epIdx))
+                        .putExtra(PlayerActivity.EXTRA_PLAYLIST_INDEX, epIdx)
+                        .putExtra(PlayerActivity.EXTRA_PREFER_MASTER, preferMaster))
                 }
-                // Host serves video via JS-decrypted web player: sandboxed WebView.
-                playerUrl != null -> {
-                    streamList.adapter = StreamsAdapter(
-                        listOf(com.mlbd.tv.data.StreamOption("Open Embedded Web Player", null, null)),
-                        allowDisabledClick = true
-                    ) { _ ->
-                        startActivity(Intent(this@DetailActivity, WebViewPlayerActivity::class.java)
-                            .putExtra(WebViewPlayerActivity.EXTRA_URL, Net.absolutizeActive(playerUrl))
-                            .putExtra(WebViewPlayerActivity.EXTRA_TITLE, info.title))
-                    }
-                    streamList.post { streamList.requestFocus() }
-                }
-                else -> statusText.text = note ?: getString(R.string.error_no_streams)
+                streamList.post { streamList.requestFocus() }
             }
+            // Host serves video via JS-decrypted web player: sandboxed WebView.
+            playerUrl != null -> {
+                streamList.adapter = StreamsAdapter(
+                    listOf(com.mlbd.tv.data.StreamOption("Open Embedded Web Player", null, null)),
+                    allowDisabledClick = true
+                ) { _ ->
+                    startActivity(Intent(this@DetailActivity, WebViewPlayerActivity::class.java)
+                        .putExtra(WebViewPlayerActivity.EXTRA_URL, Net.absolutizeActive(playerUrl))
+                        .putExtra(WebViewPlayerActivity.EXTRA_TITLE, info.title))
+                }
+                streamList.post { streamList.requestFocus() }
+            }
+            else -> statusText.text = note ?: getString(R.string.error_no_streams)
+        }
     }
 
     override fun onDestroy() {
