@@ -1,6 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Player: video surface + custom D-pad OSD overlay -->
+<!-- MovieLinkBD TV player (v1.1.12) — web-player parity overlays.
+
+     Overlays (top → bottom):
+       · topBar          — 3 pills: Episode drawer / Quality / Audio language
+       · centerTransport — ↺10s · Play-Pause · ↻10s (hidden while buffering)
+       · bufferingBox    — centered cyan ring + status pill (transparent bg:
+                           the last video frame stays visible behind it)
+       · osd             — bottom bar: cyan scrubber + timestamps +
+                           Play / Prev-EP / Next-EP / Mute / Aspect / CC / Speed / Source
+       · episodeDrawer   — right panel with the full ordered episode list
+       · autoNextOverlay — "Up next" countdown pill (auto-play next episode)
+     Every interactive control is 100% D-pad navigable (bg_pill focus ring). -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#000000">
@@ -12,99 +24,360 @@
         android:keepScreenOn="true"
         app:surface_type="surface_view"
         app:use_controller="false"
-        app:resize_mode="fit"
-        xmlns:app="http://schemas.android.com/apk/res-auto" />
+        app:resize_mode="fit" />
 
-    <!-- OSD controls overlay -->
+    <!-- Top pill bar: episode drawer / quality / audio -->
+    <LinearLayout
+        android:id="@+id/topBar"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_margin="14dp"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/btnEpPill"
+            android:layout_width="wrap_content"
+            android:layout_height="42dp"
+            android:background="@drawable/bg_pill"
+            android:focusable="true"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
+            android:text="≡ EP 1"
+            android:textColor="#EAF2FA"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btnQualityPill"
+            android:layout_width="wrap_content"
+            android:layout_height="42dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_pill"
+            android:focusable="true"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
+            android:text="Auto"
+            android:textColor="#EAF2FA"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btnAudioPill"
+            android:layout_width="wrap_content"
+            android:layout_height="42dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_pill"
+            android:focusable="true"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
+            android:text="♪ Original"
+            android:textColor="#EAF2FA"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <!-- Center transport: silent-seek never opens this; OSD toggles it -->
+    <LinearLayout
+        android:id="@+id/centerTransport"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/btnRew10"
+            android:layout_width="64dp"
+            android:layout_height="64dp"
+            android:background="@drawable/bg_pill_circle"
+            android:focusable="true"
+            android:text="◀◀"
+            android:textColor="#EAF2FA"
+            android:textSize="15sp" />
+
+        <Button
+            android:id="@+id/btnCenterPlay"
+            android:layout_width="72dp"
+            android:layout_height="72dp"
+            android:layout_marginStart="18dp"
+            android:layout_marginEnd="18dp"
+            android:background="@drawable/bg_pill_circle"
+            android:focusable="true"
+            android:text="▶"
+            android:textColor="#EAF2FA"
+            android:textSize="18sp" />
+
+        <Button
+            android:id="@+id/btnFwd10"
+            android:layout_width="64dp"
+            android:layout_height="64dp"
+            android:background="@drawable/bg_pill_circle"
+            android:focusable="true"
+            android:text="▶▶"
+            android:textColor="#EAF2FA"
+            android:textSize="15sp" />
+    </LinearLayout>
+
+    <!-- Cyan buffering ring + status pill (transparent bg — video frame visible) -->
+    <LinearLayout
+        android:id="@+id/bufferingBox"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:visibility="gone">
+
+        <ProgressBar
+            android:id="@+id/bufferingSpinner"
+            android:layout_width="72dp"
+            android:layout_height="72dp"
+            android:background="@android:color/transparent"
+            android:indeterminateDrawable="@drawable/buffering_ring"
+            android:indeterminateDuration="900"
+            android:indeterminateOnly="true" />
+
+        <TextView
+            android:id="@+id/statusOverlay"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_pill"
+            android:clickable="false"
+            android:focusable="false"
+            android:paddingStart="18dp"
+            android:paddingTop="8dp"
+            android:paddingEnd="18dp"
+            android:paddingBottom="8dp"
+            android:text="Buffering…"
+            android:textColor="#EAF2FA"
+            android:textSize="14sp"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <!-- Bottom control bar (cyan scrubber + timestamp + action rows) -->
     <LinearLayout
         android:id="@+id/osd"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
-        android:background="@color/overlay_scrim"
+        android:background="#CC11161D"
         android:orientation="vertical"
-        android:padding="14dp"
+        android:padding="12dp"
         android:visibility="gone">
-
-        <SeekBar
-            android:id="@+id/seekBar"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:focusable="false" />
 
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="horizontal"
-            android:gravity="center_vertical">
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
             <TextView
                 android:id="@+id/timeNow"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp" />
+                android:text="0:00"
+                android:textColor="#37D9EE"
+                android:textSize="13sp" />
 
-            <Button
-                android:id="@+id/btnRew"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_marginStart="12dp"
-                android:background="@drawable/bg_btn"
-                android:text="◀◀ 10s"
-                android:textColor="@color/text_primary"
-                android:focusable="true" />
-
-            <Button
-                android:id="@+id/btnPlay"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_marginStart="8dp"
-                android:background="@drawable/bg_btn"
-                android:text="Play/Pause"
-                android:textColor="@color/text_primary"
-                android:focusable="true" />
-
-            <Button
-                android:id="@+id/btnFwd"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_marginStart="8dp"
-                android:background="@drawable/bg_btn"
-                android:text="10s ▶▶"
-                android:textColor="@color/text_primary"
-                android:focusable="true" />
+            <SeekBar
+                android:id="@+id/seekBar"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_marginEnd="10dp"
+                android:layout_weight="1"
+                android:focusable="false"
+                android:progressBackgroundTint="#33FFFFFF"
+                android:progressTint="#37D9EE"
+                android:thumbTint="#1FD196" />
 
             <TextView
                 android:id="@+id/timeTotal"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="12dp"
-                android:textColor="@color/text_primary"
-                android:textSize="12sp" />
-
-            <View android:layout_width="0dp" android:layout_height="1dp" android:layout_weight="1" />
-
-            <Button
-                android:id="@+id/btnAspect"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_marginStart="8dp"
-                android:background="@drawable/bg_btn"
-                android:text="Aspect"
-                android:textColor="@color/text_primary"
-                android:focusable="true" />
-
-            <Button
-                android:id="@+id/btnTracks"
-                android:layout_width="wrap_content"
-                android:layout_height="40dp"
-                android:layout_marginStart="8dp"
-                android:background="@drawable/bg_btn"
-                android:text="Audio/Subs"
-                android:textColor="@color/text_primary"
-                android:focusable="true" />
+                android:text="0:00"
+                android:textColor="#8FA0B8"
+                android:textSize="13sp" />
         </LinearLayout>
+
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnPlay"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:background="@drawable/bg_pill"
+                    android:focusable="true"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
+                    android:text="Play"
+                    android:textColor="#EAF2FA"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnPrevEp"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_pill"
+                    android:focusable="true"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:text="|◀ EP"
+                    android:textColor="#EAF2FA"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnNextEp"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_pill"
+                    android:focusable="true"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:text="EP ▶|"
+                    android:textColor="#EAF2FA"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnMute"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_pill"
+                    android:focusable="true"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:text="Mute"
+                    android:textColor="#EAF2FA"
+                    android:textSize="13sp" />
+
+                <View
+                    android:layout_width="24dp"
+                    android:layout_height="1dp" />
+
+                <Button
+                    android:id="@+id/btnAspect"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_pill"
+                    android:focusable="true"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:text="Aspect"
+                    android:textColor="#EAF2FA"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnTracks"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_pill"
+                    android:focusable="true"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:text="CC / Tracks"
+                    android:textColor="#EAF2FA"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnSpeed"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_pill"
+                    android:focusable="true"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:text="1.0x"
+                    android:textColor="#EAF2FA"
+                    android:textSize="13sp" />
+
+                <Button
+                    android:id="@+id/btnSettings"
+                    android:layout_width="wrap_content"
+                    android:layout_height="40dp"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_pill"
+                    android:focusable="true"
+                    android:paddingStart="14dp"
+                    android:paddingEnd="14dp"
+                    android:text="Source"
+                    android:textColor="#EAF2FA"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </HorizontalScrollView>
+    </LinearLayout>
+
+    <!-- Right-side episode drawer: full ordered list, current highlighted -->
+    <FrameLayout
+        android:id="@+id/episodeDrawer"
+        android:layout_width="340dp"
+        android:layout_height="match_parent"
+        android:layout_gravity="end"
+        android:background="@drawable/bg_drawer"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#33111161D"
+                android:padding="14dp"
+                android:text="EPISODES"
+                android:textColor="#37D9EE"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/episodeList"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:clipToPadding="false"
+                android:padding="8dp" />
+        </LinearLayout>
+    </FrameLayout>
+
+    <!-- Auto-next countdown pill (OK: play now · BACK: cancel) -->
+    <LinearLayout
+        android:id="@+id/autoNextOverlay"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="140dp"
+        android:background="@drawable/bg_pill"
+        android:orientation="horizontal"
+        android:paddingStart="18dp"
+        android:paddingTop="10dp"
+        android:paddingEnd="18dp"
+        android:paddingBottom="10dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/autoNextText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Up next"
+            android:textColor="#EAF2FA"
+            android:textSize="14sp" />
     </LinearLayout>
 
     <!-- Silent-seek feedback badge: shown briefly on 10s seeks, never touches
@@ -114,30 +387,16 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center"
-        android:background="@color/overlay_scrim"
+        android:background="@drawable/bg_pill"
+        android:clickable="false"
+        android:focusable="false"
         android:padding="10dp"
         android:text="+10s · 0:00"
-        android:textColor="@color/text_primary"
+        android:textColor="#EAF2FA"
         android:textSize="15sp"
-        android:focusable="false"
-        android:clickable="false"
         android:visibility="gone" />
 
-    <!-- Stream-expiry recovery status ("Stream link expired, refreshing…").
-         Focus-free overlay so recovery never steals D-pad focus. -->
-    <TextView
-        android:id="@+id/statusOverlay"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="center"
-        android:background="@color/overlay_scrim"
-        android:padding="16dp"
-        android:text="Stream link expired, refreshing…"
-        android:textColor="@color/text_primary"
-        android:textSize="16sp"
-        android:focusable="false"
-        android:clickable="false"
-        android:visibility="gone" />
+    <!-- Stream-expiry recovery status pill (inside bufferingBox, non-focusable). -->
 
     <!-- Fatal / offline state: "Stream timed out" or "No internet" with
          D-pad navigable Retry Now / Exit Player. The activity NEVER closes
@@ -164,7 +423,7 @@
                 android:layout_height="wrap_content"
                 android:gravity="center"
                 android:text="Stream timed out"
-                android:textColor="@color/text_primary"
+                android:textColor="#EAF2FA"
                 android:textSize="17sp"
                 android:focusable="false" />
 
@@ -179,19 +438,25 @@
                     android:layout_width="wrap_content"
                     android:layout_height="44dp"
                     android:layout_marginEnd="12dp"
-                    android:background="@drawable/bg_btn"
+                    android:background="@drawable/bg_pill"
+                    android:focusable="true"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
                     android:text="Retry Now"
-                    android:textColor="@color/text_primary"
-                    android:focusable="true" />
+                    android:textColor="#EAF2FA"
+                    android:textSize="13sp" />
 
                 <Button
                     android:id="@+id/btnExitPlayer"
                     android:layout_width="wrap_content"
                     android:layout_height="44dp"
-                    android:background="@drawable/bg_btn"
+                    android:background="@drawable/bg_pill"
+                    android:focusable="true"
+                    android:paddingStart="16dp"
+                    android:paddingEnd="16dp"
                     android:text="Exit Player"
-                    android:textColor="@color/text_primary"
-                    android:focusable="true" />
+                    android:textColor="#EAF2FA"
+                    android:textSize="13sp" />
             </LinearLayout>
         </LinearLayout>
     </FrameLayout>
@@ -201,10 +466,10 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="center"
-        android:background="@color/overlay_scrim"
+        android:background="@drawable/bg_pill"
         android:padding="14dp"
-        android:text="OK: controls · ◀▶ / double-tap seek 10s · ▲▼ aspect/tracks · BACK: hide/exit"
-        android:textColor="@color/text_primary"
+        android:text="OK: controls · ◀▶ seek 10s · ≡ episodes"
+        android:textColor="#EAF2FA"
         android:textSize="13sp"
-        android:visibility="visible" />
+        android:visibility="gone" />
 </FrameLayout>
