@@ -57,8 +57,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  *     · Previous / Next episode buttons; instant, never exits;
  *     · Auto-next: on STATE_ENDED a 5s countdown pill ("Up next · EP 46 —
  *       starting in 5s · OK: play now · BACK: cancel") auto-plays the next
- *       episode seamlessly (per-episode watch positions are remembered in
- *      -session and resumed with a 2s keyframe rewind).
+ *       episode seamlessly (per-episode watch positions are remembered and
+ *       resumed with a 2s keyframe rewind).
  *
  * QUALITY / AUDIO / SUBTITLES / SPEED / ASPECT (no progress loss)
  *   · Quality pill — ABR auto + per-height track overrides + source-level
@@ -191,7 +191,7 @@ class PlayerActivity : AppCompatActivity() {
     private var recoverInFlight = false     // recovery coroutine running
     private var recovering = false          // a recovery-built item is playing out
 
-    /** Per-episode watch positions ("detailUrl|epN" → ms), session-scoped. */
+    /** Per-episode watch positions ("detailUrl|epN" → ms), persisted. */
     private val progressPrefs by lazy {
         getSharedPreferences("mlbd_player_progress", Context.MODE_PRIVATE)
     }
@@ -242,15 +242,17 @@ class PlayerActivity : AppCompatActivity() {
     // ---- seamless auto-next countdown --------------------------------------
     private var autoNextRunning = false
     private var autoNextRemaining = 0
-    private val autoNextTick = Runnable {
-        if (isFinishing || isDestroyed || !autoNextRunning) return@Runnable
-        autoNextRemaining--
-        if (autoNextRemaining <= 0) {
-            startNextEpisodeNow()
-            return@Runnable
+    private val autoNextTick: Runnable = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || !autoNextRunning) return
+            autoNextRemaining--
+            if (autoNextRemaining <= 0) {
+                startNextEpisodeNow()
+                return
+            }
+            autoNextText.text = countdownText(autoNextRemaining)
+            handler.postDelayed(this, 1_000)
         }
-        autoNextText.text = countdownText(autoNextRemaining)
-        handler.postDelayed(autoNextTick, 1_000)
     }
 
     /**
@@ -375,7 +377,6 @@ class PlayerActivity : AppCompatActivity() {
         // attached per mirror by updateMediaHeaders().
         httpFactory = OkHttpDataSource.Factory(Net.client)
             .setUserAgent(Net.UA)
-            .setAllowCrossProtocolRedirects(true)
 
         // Small buffers keep memory bounded on 1GB boxes.
         val loadControl = DefaultLoadControl.Builder()
@@ -910,7 +911,7 @@ class PlayerActivity : AppCompatActivity() {
             if (!this::player.isInitialized) return@onPlayerThread
             try {
                 player.volume = if (muted) 0f else 1f
-                player.setPlaybackSpeed(speed.toDouble())
+                player.setPlaybackSpeed(speed)
             } catch (_: Exception) {
                 // player tearing down — nothing to apply
             }
