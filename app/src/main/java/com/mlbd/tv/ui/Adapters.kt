@@ -1,5 +1,6 @@
 package com.mlbd.tv.ui
 
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -12,6 +13,38 @@ import com.mlbd.tv.data.Category
 import com.mlbd.tv.data.MediaCard
 import com.mlbd.tv.data.Rail
 import com.mlbd.tv.data.StreamOption
+
+/**
+ * D-pad OK / ENTER hardening for every selectable row in the app.
+ *
+ * Android TV remotes send KEYCODE_DPAD_CENTER (or KEYCODE_ENTER); the
+ * framework performs a click on ACTION_UP for focused clickable views, but
+ * the built-in path can be swallowed by recycled-row state, repeated key
+ * codes or flaky firmware. This listener handles BOTH codes explicitly:
+ * ACTION_DOWN shows the pressed state, ACTION_UP fires exactly ONE click
+ * (the event is consumed so the built-in path cannot double-fire).
+ *
+ * [enabled] mirrors the row's selectable state — disabled rows swallow the
+ * press without acting (and are skipped by focus search).
+ */
+internal fun dpadOkClick(v: View, enabled: Boolean, action: () -> Unit) {
+    v.setOnKeyListener { view, keyCode, event ->
+        val okKey = keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER
+        when {
+            okKey && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 -> {
+                if (enabled) view.isPressed = true
+                true
+            }
+            okKey && event.action == KeyEvent.ACTION_UP -> {
+                val wasPressed = view.isPressed
+                view.isPressed = false
+                if (enabled && wasPressed) action()
+                true
+            }
+            else -> false
+        }
+    }
+}
 
 /** Poster card (grid + rails). Coil load is auto-cancelled on rebind/recycle. */
 class CardsAdapter(
@@ -37,6 +70,9 @@ class CardsAdapter(
     override fun onBindViewHolder(h: VH, pos: Int) {
         bindView(h.itemView, cards[pos])
         h.itemView.setOnClickListener { onClick(cards[pos]) }
+        h.itemView.isFocusable = true
+        h.itemView.isClickable = true
+        dpadOkClick(h.itemView, true) { onClick(cards[pos]) }   // OK plays the title
     }
 
     fun replace(newCards: List<MediaCard>) {
@@ -103,6 +139,12 @@ class RailsAdapter(
         }
         h.list.layoutManager = LinearLayoutManager(h.list.context, LinearLayoutManager.HORIZONTAL, false)
         h.list.adapter = CardsAdapter(rail.cards, onCard)
+        if (rail.showAllHref != null) {
+            h.title.isClickable = true
+            dpadOkClick(h.title, true) { onShowAll(rail) }   // OK opens "Show All"
+        } else {
+            h.title.setOnKeyListener(null)
+        }
     }
 }
 
@@ -125,6 +167,9 @@ class PillsAdapter(
     override fun onBindViewHolder(h: PVH, pos: Int) {
         h.text.text = cats[pos].label
         h.itemView.setOnClickListener { onClick(cats[pos]) }
+        h.itemView.isFocusable = true
+        h.itemView.isClickable = true
+        dpadOkClick(h.itemView, true) { onClick(cats[pos]) }
     }
 }
 
@@ -156,54 +201,15 @@ class StreamsAdapter(
             else -> "WEB"
         }
         val playable = s.hlsUrl != null || s.mp4Url != null
-        h.itemView.setOnClickListener { if (playable || allowDisabledClick) onClick(s) }
-        h.itemView.isEnabled = playable || allowDisabledClick
-    }
-}
-
-/**
- * In-player episode drawer row (v1.1.12, D-pad navigable).
- * Shows the ordered episode list (EP 1 … EP 118+ / NEW); the ACTIVE episode
- * is highlighted in cyan with a ▶ marker, meta line carries quality variants
- * and audio-language tags (e.g. "1080p · Bangla Dubbed · CC").
- */
-class EpisodeDrawerAdapter(
-    private val onClick: (Int) -> Unit
-) : RecyclerView.Adapter<EpisodeDrawerAdapter.EVH>() {
-
-    private var episodes: List<com.mlbd.tv.data.EpisodeInfo> = emptyList()
-    private var activeIndex = -1
-
-    fun update(list: List<com.mlbd.tv.data.EpisodeInfo>, active: Int) {
-        episodes = list
-        activeIndex = active
-        notifyDataSetChanged()
-    }
-
-    class EVH(v: View) : RecyclerView.ViewHolder(v) {
-        val label: TextView = v.findViewById(R.id.epLabel)
-        val meta: TextView = v.findViewById(R.id.epMeta)
-    }
-
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = EVH(
-        LayoutInflater.from(parent.context).inflate(R.layout.item_episode, parent, false)
-    )
-
-    override fun getItemCount() = episodes.size
-
-    override fun onBindViewHolder(h: EVH, pos: Int) {
-        val ep = episodes[pos]
-        val isCurrent = pos == activeIndex
-        h.label.text = (if (isCurrent) "▶ " else "") + ep.displayLabel()
-        h.label.setTextColor(if (isCurrent) 0xFF37D9EE.toInt() else 0xFFEAF2FA.toInt())
-        val parts = ArrayList<String>()
-        val q = ep.qualityTags.filter { it.isNotBlank() && it != "Auto" }
-        if (q.isNotEmpty()) parts.add(q.joinToString("/"))
-        ep.audioTag?.let { parts.add(it) }
-        if (ep.subtitles.isNotEmpty()) parts.add("CC")
-        h.meta.text = parts.joinToString(" · ")
-        h.meta.visibility = if (parts.isEmpty()) View.GONE else View.VISIBLE
-        h.itemView.setOnClickListener { onClick(pos) }
+        val selectable = playable || allowDisabledClick
+        h.itemView.setOnClickListener { if (selectable) onClick(s) }
+        // Disabled rows are skipped by D-pad focus search — a URL-less row
+        // must never become a dead focus target that swallows OK.
+        h.itemView.isEnabled = selectable
+        h.itemView.isFocusable = selectable
+        h.itemView.isClickable = selectable
+        if (selectable) dpadOkClick(h.itemView, true) { onClick(s) }
+        else h.itemView.setOnKeyListener(null)
     }
 }
 
