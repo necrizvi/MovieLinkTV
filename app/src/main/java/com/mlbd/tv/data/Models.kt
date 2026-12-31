@@ -44,7 +44,9 @@ data class Category(val label: String, val href: String)
 data class StreamOption(
     val label: String,   // "Movie", "Ep 1", "Master (auto quality)"…
     val hlsUrl: String?, // HLS master playlist (Media3 plays natively)
-    val mp4Url: String?  // progressive MP4 fallback
+    val mp4Url: String?, // progressive MP4 fallback
+    val downloadUrl: String? = null  // decoded download-source URL needing hop
+                                     // resolution before playback (v1.1.15)
 )
 
 /** Result of parsing a detail page. */

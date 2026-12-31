@@ -209,4 +209,87 @@ object Resolver {
         prefs(ctx).edit().putLong(KEY_AT, 0L).apply()
         cached = null
     }
+
+    // ---- Direct Download-Link Stream Fallback (v1.1.15) ----------------------
+
+    /**
+     * Max gateway hops followed for one download link (click-bridge
+     * `/continue/...` chains, countdown pages). Bounded — no loops.
+     */
+    const val DL_MAX_HOPS = 6
+
+    /**
+     * Follow a decoded download URL to its final DIRECT playable video URL
+     * and return it as a StreamOption (progressive/HLS).
+     *
+     * Pipeline (each hop bounded, everything runs on Dispatchers.IO inside
+     * Net.getHtml*):
+     *   1. Google Drive file links are rewritten to `uc?export=download`.
+     *   2. URLs that are already direct media (.mp4/.mkv/.m3u8, workers.dev,
+     *      fastcloud/movielinkapp CDN) finish immediately.
+     *   3. Otherwise the page is fetched WITH the site CookieJar + Referer;
+     *      JS / meta-refresh gateways (location.replace, countdown pages)
+     *      are followed hop by hop; [Scraper.fallbackStreamsPublic] scans
+     *      each intermediate page for embedded media URLs.
+     *   4. Pure ad domains (joya9, hai8g, knowacaliforniafarmer,
+     *      affectionatestorage, …) are only ever INTERMEDIATE hops — a final
+     *      answer is never taken from their body, only from a redirect
+     *      target that escapes them.
+     *
+     * Returns null when nothing playable was found (caller keeps its
+     * current source). Never throws.
+     */
+    suspend fun resolveDownloadStream(dl: DownloadLink, referer: String): StreamOption? =
+        resolveDownloadUrl(dl.url, referer)?.let { u ->
+            StreamOption(
+                dl.label,
+                if (u.endsWith(".m3u8") || ".m3u8" in u) u else null,
+                if (!u.endsWith(".m3u8")) u else null
+            )
+        }
+
+    /** Core hop follower — returns the final direct media URL or null. */
+    suspend fun resolveDownloadUrl(rawUrl: String, referer: String): String? {
+        var current = DlCodec.driveDirectUrl(rawUrl) ?: rawUrl
+        if (current.isBlank() || !current.startsWith("http")) return null
+
+        repeat(DL_MAX_HOPS) {
+            if (DlCodec.isDirectVideoUrl(current)) return current
+            val html = Net.getHtml(current, referer = referer) ?: return null
+            if (Net.isChallengeBody(html)) return null
+
+            // 1) JS / meta-refresh gateway → follow the target.
+            val target = Scraper.extractJsRedirect(html)
+            if (target != null && target.startsWith("http") &&
+                sanitizeBase(target) != null && !Scraper.isAdLink(target)) {
+                current = target
+                return@repeat            // next hop
+            }
+
+            // 2) Countdown / click-bridge page: media is usually embedded — scan it.
+            DlCodec.pickStream(current, html)?.let { return it }
+
+            // 3) "Download Now"-style anchor to another gateway/media file.
+            val next = org.jsoup.Jsoup.parse(html, current).let { doc ->
+                doc.select("a[href]").firstOrNull { el ->
+                    val h = el.absUrl("href").ifBlank { el.attr("href") }
+                    val t = el.text().lowercase()
+                    // /continue/ click-bridges are followed as INTERMEDIATE
+                    // hops; pure ad hosts (joya9, hai8g, …) are never the
+                    // final target but a redirect that escapes them is OK.
+                    (DlCodec.isDirectVideoUrl(h) || t.contains("download") || t.contains("দেখুন") ||
+                        h.contains("/continue/")) &&
+                        (h.contains("/continue/") || !Scraper.isAdLink(h))
+                }?.let { it.absUrl("href").ifBlank { it.attr("href") } }
+            } ?: return null
+            val stepped = DlCodec.driveDirectUrl(next) ?: next
+            if (stepped == current) return null          // self-loop guard
+            current = stepped
+        }
+        // Out of hops: accept only a URL that IS direct media.
+        return if (DlCodec.isDirectVideoUrl(current)) current else null
+    }
+
+    private fun hostOf(url: String): String =
+        try { java.net.URL(url).host } catch (_: Exception) { "" }
 }
