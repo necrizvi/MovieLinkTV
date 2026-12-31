@@ -161,6 +161,52 @@ class StreamsAdapter(
     }
 }
 
+/**
+ * In-player episode drawer row (v1.1.12, D-pad navigable).
+ * Shows the ordered episode list (EP 1 … EP 118+ / NEW); the ACTIVE episode
+ * is highlighted in cyan with a ▶ marker, meta line carries quality variants
+ * and audio-language tags (e.g. "1080p · Bangla Dubbed · CC").
+ */
+class EpisodeDrawerAdapter(
+    private val onClick: (Int) -> Unit
+) : RecyclerView.Adapter<EpisodeDrawerAdapter.EVH>() {
+
+    private var episodes: List<com.mlbd.tv.data.EpisodeInfo> = emptyList()
+    private var activeIndex = -1
+
+    fun update(list: List<com.mlbd.tv.data.EpisodeInfo>, active: Int) {
+        episodes = list
+        activeIndex = active
+        notifyDataSetChanged()
+    }
+
+    class EVH(v: View) : RecyclerView.ViewHolder(v) {
+        val label: TextView = v.findViewById(R.id.epLabel)
+        val meta: TextView = v.findViewById(R.id.epMeta)
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = EVH(
+        LayoutInflater.from(parent.context).inflate(R.layout.item_episode, parent, false)
+    )
+
+    override fun getItemCount() = episodes.size
+
+    override fun onBindViewHolder(h: EVH, pos: Int) {
+        val ep = episodes[pos]
+        val isCurrent = pos == activeIndex
+        h.label.text = (if (isCurrent) "▶ " else "") + ep.displayLabel()
+        h.label.setTextColor(if (isCurrent) 0xFF37D9EE.toInt() else 0xFFEAF2FA.toInt())
+        val parts = ArrayList<String>()
+        val q = ep.qualityTags.filter { it.isNotBlank() && it != "Auto" }
+        if (q.isNotEmpty()) parts.add(q.joinToString("/"))
+        ep.audioTag?.let { parts.add(it) }
+        if (ep.subtitles.isNotEmpty()) parts.add("CC")
+        h.meta.text = parts.joinToString(" · ")
+        h.meta.visibility = if (parts.isEmpty()) View.GONE else View.VISIBLE
+        h.itemView.setOnClickListener { onClick(pos) }
+    }
+}
+
 /** Detail meta badges row (simple wrapped chips as a single text line per row). */
 class MetaAdapter(private val items: List<String>) : RecyclerView.Adapter<MetaAdapter.MVH>() {
     class MVH(v: View) : RecyclerView.ViewHolder(v) {
