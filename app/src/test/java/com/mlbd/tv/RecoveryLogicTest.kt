@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.mlbd.tv.data.DlCodec
 import com.mlbd.tv.data.Net
 import com.mlbd.tv.data.NetGuard
 import com.mlbd.tv.data.Scraper
@@ -437,5 +438,194 @@ class DpadLaunchContractTest {
         assertTrue(launched.getStringExtra(WebViewPlayerActivity.EXTRA_URL)!!.endsWith("/p/tok7"))
         assertTrue(pc.get().isFinishing)
         pc.destroy()
+    }
+}
+
+/**
+ * DIRECT DOWNLOAD-LINK STREAM FALLBACK TESTS (v1.1.15).
+ *
+ * Covers the exact MovieLinkBD LCG cipher (data-dl / data-ds / data-dr) and
+ * the automatic pipeline that falls back from a failed window.__PD2
+ * extraction to download-link stream resolution.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [21], application = MlbdApp::class)
+class DownloadFallbackTest {
+
+    // ---- LCG cipher ----------------------------------------------------------
+
+    /**
+     * Byte-exact vectors produced by the page's own `dec(b,s,r)` JS
+     * (Math.imul LCG, warmup rounds, advance-before-XOR per byte).
+     */
+    @Test
+    fun `data-dl decodes with the site LCG cipher seed d8765c6b 300 warmup rounds`() {
+        val plain = DlCodec.decode(
+            "bB+rDHLxBpulEAGRQUxBoYVd0lb9hYPAL5mgnEYQxUhPyKDq3TK/YRXgncBkMswu7FGLXwOgXliZSYACuEii7JfJHOrZn/MXkOsr5Q==",
+            "d8765c6b", 300)
+        assertEquals("https://cdn.fastcloud.movielinkapp.com/ep01/720p/f5a2/video.mp4?token=abc123", plain)
+    }
+
+    @Test
+    fun `data-dl decodes with zero seed and zero rounds`() {
+        val plain = DlCodec.decode(
+            "aKhwFdklgjI+qIzafjA4fB8eAJg+nHbCT3ttwNEyZgR3ORF5lpo56d85a+LaDCbkPvzQuw==",
+            "0", 0)
+        assertEquals("https://drive.google.com/file/d/1AbCdEfGh123456/view", plain)
+    }
+
+    @Test
+    fun `malformed cipher input never throws`() {
+        assertNull(DlCodec.decode(null, "d8765c6b", 300))
+        assertNull(DlCodec.decode("", "d8765c6b", 300))
+        assertNull(DlCodec.decode("!!!not-base64!!!", "d8765c6b", 300))
+        assertNull(DlCodec.decode("aGVsbG8=", "", 300))          // blank seed
+        assertNull(DlCodec.decode("aGVsbG8=", "zzzz-not-hex", 1)) // invalid hex
+        // Valid base64 but the plaintext is not a URL → rejected.
+        assertNull(DlCodec.decode("aGVsbG8=", "0", 0))
+    }
+
+    // ---- download button extraction ------------------------------------------
+
+    private fun epCardHtml(url: String, seed: String, rounds: Int, cipher: String) = """
+        <html><body><div id="mlbdEpisodeDownloads"><div class="row" id="mlbdEpisodeDownloadGrid">
+        <div class="ep-card" data-ep="episode 106 episode 106" data-episode-number="106">
+          <h5 class="mlbd-episode-title">Episode 106</h5>
+          <a href="#" data-dl="$cipher" data-ds="$seed" data-dr="$rounds" class="btn">720p x264 436 MB</a>
+        </div></div></div></body></html>
+    """
+
+    @Test
+    fun `ep-card download buttons are decoded with episode resolution and size`() {
+        val cipher = "bB+rDHLxBpulEAGRQUxBoYVd0lb9hYPAL5mgnEYQxUhPyKDq3TK/YRXgncBkMswu7FGLXwOgXliZSYACuEii7JfJHOrZn/MXkOsr5Q=="
+        val links = DlCodec.parseDownloadLinks(
+            epCardHtml("", "d8765c6b", 300, cipher))
+        assertEquals(1, links.size)
+        val dl = links[0]
+        assertEquals(106, dl.episode)
+        assertEquals("720P", dl.resolution)
+        assertEquals("436 MB", dl.size)
+        assertEquals("https://cdn.fastcloud.movielinkapp.com/ep01/720p/f5a2/video.mp4?token=abc123", dl.url)
+        assertTrue(dl.label.contains("Ep 106"))
+        assertTrue(dl.label.contains("720P"))
+        assertTrue(dl.label.endsWith("[DL]"))
+    }
+
+    @Test
+    fun `episode number falls back to card title text`() {
+        val links = DlCodec.parseDownloadLinks(epCardHtml("", "d8765c6b", 300,
+            "bB+rDHLxBpulEAGRQUxBoYVd0lb9hYPAL5mgnEYQxUhPyKDq3TK/YRXgncBkMswu7FGLXwOgXliZSYACuEii7JfJHOrZn/MXkOsr5Q==")
+            .replace("""data-episode-number="106"""", "")
+            .replace("""data-ep="episode 106 episode 106"""", ""))
+        assertEquals(106, links[0].episode)   // from "Episode 106" in the h5
+    }
+
+    @Test
+    fun `season zip archives are excluded from the playable list`() {
+        val html = """<a data-dl="${zipCipher()}" data-ds="d8765c6b" data-dr="300">Season 1 Zip 1.6 GB</a>"""
+        assertTrue(DlCodec.parseDownloadLinks(html).isEmpty())
+    }
+
+    private fun zipCipher(): String {
+        // Encode a .zip URL with the same cipher so the archive filter fires.
+        var x = 0xd8765c6b.toInt().toLong() and 0xFFFFFFFFL
+        fun lcg() { x = (x * 1103515245L + 12345L) and 0xFFFFFFFFL }
+        repeat(300) { lcg() }
+        val bytes = "https://cdn.movielinkapp.com/s01-pack.zip".toByteArray()
+        val out = ByteArray(bytes.size)
+        for (i in bytes.indices) { lcg(); out[i] = (((bytes[i].toInt() and 0xFF) xor ((x shr 16) and 255L).toInt()) and 0xFF).toByte() }
+        return android.util.Base64.encodeToString(out, android.util.Base64.NO_WRAP)
+    }
+
+    @Test
+    fun `dlm-box movie buttons are extracted`() {
+        val cipher = "bB+rDHLxBpulEAGRQUxBoYVd0lb9hYPAL5mgnEYQxUhPyKDq3TK/YRXgncBkMswu7FGLXwOgXliZSYACuEii7JfJHOrZn/MXkOsr5Q=="
+        val html = """<div class="dlm-box"><strong>1080p</strong>
+            <a data-dl="$cipher" data-ds="d8765c6b" data-dr="300">1080p 1.6 GB</a></div>"""
+        val links = DlCodec.parseDownloadLinks(html)
+        assertEquals(1, links.size)
+        assertEquals("1080P", links[0].resolution)
+        assertEquals("1.6 GB", links[0].size)
+        assertNull(links[0].episode)   // movie page: no episode number
+    }
+
+    // ---- failed __PD2 → download fallback pipeline -----------------------------
+
+    @Test
+    fun `maintenance notice is detected`() {
+        assertTrue(DlCodec.isMaintenanceNotice(
+            "<div>অনলাইন স্ট্রিমিং সাময়িকভাবে বন্ধ আছে। ডাউনলোড করুন।</div>"))
+        assertFalse(DlCodec.isMaintenanceNotice("<div>Online streaming is up</div>"))
+    }
+
+    @Test
+    fun `failed pd2 extraction falls back to download-link stream rows`() {
+        // 1. The player page / detail page yields NO __PD2 streams (offline
+        //    player disabled, maintenance notice on the page):
+        val detailHtml = epCardHtml("", "d8765c6b", 300,
+            "bB+rDHLxBpulEAGRQUxBoYVd0lb9hYPAL5mgnEYQxUhPyKDq3TK/YRXgncBkMswu7FGLXwOgXliZSYACuEii7JfJHOrZn/MXkOsr5Q==")
+        val pd2 = Scraper.parsePd2Streams(detailHtml)
+        assertTrue("no online streams available", pd2.isEmpty())
+        val playable = pd2.filter { it.hlsUrl != null || it.mp4Url != null }
+        assertTrue(playable.isEmpty())
+
+        // 2. The automatic fallback decodes the download buttons instead —
+        //    mirrors DetailActivity's raw.isEmpty() branch.
+        val dlLinks = DlCodec.parseDownloadLinks(detailHtml)
+        assertTrue("fallback must find the download source", dlLinks.isNotEmpty())
+        val rows = dlLinks.map { StreamOption(it.label, null, null, downloadUrl = it.url) }
+        assertTrue(rows.all { it.downloadUrl != null })
+        assertTrue(rows.all { it.hlsUrl == null && it.mp4Url == null })   // resolved on OK
+    }
+
+    // ---- hop / direct-URL helpers -----------------------------------------------
+
+    @Test
+    fun `direct video urls are recognized`() {
+        assertTrue(DlCodec.isDirectVideoUrl("https://cdn.example.com/v/ep1.mp4?tok=1"))
+        assertTrue(DlCodec.isDirectVideoUrl("https://cdn.example.com/v/ep1.MKV"))
+        assertTrue(DlCodec.isDirectVideoUrl("https://cache.example.workers.dev/ep1/index.m3u8"))
+        assertTrue(DlCodec.isDirectVideoUrl("https://fastcloud.cdn.com/e1/720p/a.mp4"))
+        assertFalse(DlCodec.isDirectVideoUrl("https://site.com/continue/x"))
+        assertFalse(DlCodec.isDirectVideoUrl("/relative/path.mp4"))
+    }
+
+    @Test
+    fun `google drive file links transform to direct download endpoints`() {
+        assertEquals(
+            "https://drive.google.com/uc?export=download&id=1AbCdEfGh123456",
+            DlCodec.driveDirectUrl("https://drive.google.com/file/d/1AbCdEfGh123456/view?usp=sharing"))
+        assertNull(DlCodec.driveDirectUrl("https://example.com/not-drive"))
+    }
+
+    @Test
+    fun `resolution and size parsing follows the page labels`() {
+        assertEquals("720P", DlCodec.resolutionOf("720p x264 436 MB"))
+        assertEquals("1080P", DlCodec.resolutionOf("1080p HEVC"))
+        assertEquals("4K", DlCodec.resolutionOf("4K UHD"))
+        assertEquals("4K", DlCodec.resolutionOf("2160p"))
+        assertEquals("436 MB", DlCodec.sizeOf("720p x264 436 MB"))
+        assertEquals("1.6 GB", DlCodec.sizeOf("1080p 1.6 GB"))
+        assertEquals("1.5 GB", DlCodec.sizeOf("1500 MB"))   // MB ≥ 1000 shown as GB
+        assertNull(DlCodec.sizeOf("no size here"))
+    }
+
+    @Test
+    fun `episode number is parsed from labels`() {
+        assertEquals(106, DlCodec.episodeNumberOf("Episode 106"))
+        assertEquals(7, DlCodec.episodeNumberOf("EP 7"))
+        assertNull(DlCodec.episodeNumberOf("Season 1"))
+    }
+
+    @Test
+    fun `pickStream prefers the url itself over page scans`() {
+        assertEquals("https://cdn.example.com/v.mp4",
+            DlCodec.pickStream("https://cdn.example.com/v.mp4", null))
+        assertEquals("https://drive.google.com/uc?export=download&id=9",
+            DlCodec.pickStream("https://drive.google.com/file/d/9/view", null))
+        assertEquals("https://cdn.example.com/direct.mp4",
+            DlCodec.pickStream("https://gateway.example.com/x",
+                "<html><a href='https://cdn.example.com/direct.mp4'>dl</a>"))
+        assertNull(DlCodec.pickStream("https://gateway.example.com/x", "<html>nothing</html>"))
     }
 }
