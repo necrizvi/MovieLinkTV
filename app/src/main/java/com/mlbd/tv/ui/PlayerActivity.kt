@@ -30,8 +30,11 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import com.mlbd.tv.R
+import com.mlbd.tv.data.DlCodec
+import com.mlbd.tv.data.DownloadLink
 import com.mlbd.tv.data.Net
 import com.mlbd.tv.data.NetGuard
+import com.mlbd.tv.data.Resolver
 import com.mlbd.tv.data.Scraper
 import com.mlbd.tv.data.StreamOption
 import kotlinx.coroutines.launch
@@ -375,6 +378,73 @@ class PlayerActivity : AppCompatActivity() {
         playingHls = hlsUrl != null
         watcher.start()   // connectivity watcher for the whole playback session
         play(hlsUrl ?: mp4Url!!)
+        prefetchDlSources()   // v1.1.15: cache decoded download links for the Source pill
+    }
+
+    // ---- Direct Download-Link Stream Fallback (v1.1.15) ----------------------
+
+    /** Decoded download links of the current title, cached for the Source pill. */
+    @Volatile private var dlSources: List<DownloadLink> = emptyList()
+
+    /**
+     * One bounded background fetch of the detail page's download buttons so
+     * the Source/Quality pill can offer them without a mid-dialog wait.
+     * Best-effort: failure simply leaves the pill with stream sources only.
+     */
+    private fun prefetchDlSources() {
+        if (detailUrl.isBlank()) return
+        lifecycleScope.launch {
+            try {
+                val html = withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) {
+                    Net.getHtmlSmart(Net.absolutizeActive(detailUrl), referer = Net.activeBase)
+                } ?: return@launch
+                dlSources = DlCodec.parseDownloadLinks(html)
+            } catch (_: Exception) { /* pill just stays stream-only */ }
+        }
+    }
+
+    /**
+     * LAST-RESORT recovery when the /p/<token> player page is dead or the
+     * online stream is disabled: re-scrape the DETAIL page, decode the
+     * matching episode's download button (LCG data-dl cipher) and hop it to
+     * a direct video URL. Returns ONE resolved StreamOption or empty.
+     */
+    private suspend fun resolveDlFallback(): List<StreamOption> {
+        if (detailUrl.isBlank()) return emptyList()
+        val detail = Net.absolutizeActive(detailUrl)
+        val html = Net.getHtmlSmart(detail, referer = Net.activeBase) ?: return emptyList()
+        val links = DlCodec.parseDownloadLinks(html)
+        if (links.isEmpty()) return emptyList()
+        // Prefer the link matching the current episode ("Ep 3" label), else
+        // the first available download source.
+        val epNum = Regex("Ep (\\d+)").find(streamLabel)?.groupValues?.get(1)?.toIntOrNull()
+        val chosen = links.firstOrNull { it.episode != null && it.episode == epNum }
+            ?: links.firstOrNull() ?: return emptyList()
+        return listOfNotNull(Resolver.resolveDownloadStream(chosen, referer = detail))
+    }
+
+    /** User picked a download source in the Source/Quality pill: resolve + swap. */
+    private fun switchToDlSource(dl: DownloadLink) {
+        showSpinner()
+        lifecycleScope.launch {
+            val resolved = withTimeoutOrNull(NetGuard.LOADING_TIMEOUT_MS) {
+                Resolver.resolveDownloadStream(dl, referer = Net.absolutizeActive(detailUrl))
+            }
+            if (isFinishing || isDestroyed || !::player.isInitialized) return@launch
+            if (resolved == null) {
+                showFatalOverlay("Download source unavailable — try another source")
+                return@launch
+            }
+            saveExactPosition()
+            hlsUrl = resolved.hlsUrl
+            mp4Url = resolved.mp4Url
+            playingHls = resolved.hlsUrl != null
+            streamLabel = resolved.label
+            hideFatalOverlay()
+            hideSpinner()
+            updateMediaHeaders()
+            play(resolved.hlsUrl ?: resolved.mp4Url ?: return@launch, resumeMs)
+        }
     }
 
     // ---- position bookkeeping ----------------------------------------------
@@ -542,7 +612,9 @@ class PlayerActivity : AppCompatActivity() {
             val page = Scraper.parseDetail(html, detail).iframeUrl?.let { Net.absolutizeActive(it) }
             if (page != null) streams = Scraper.parseStreams(detail, page, referer = detail)
             if (streams.isEmpty()) streams = Scraper.fallbackStreamsPublic(html)
+            if (streams.isEmpty()) streams = resolveDlFallback()   // v1.1.15 DL fallback
         }
+        if (streams.isEmpty()) streams = resolveDlFallback()       // player page dead entirely
         return streams.filter { it.hlsUrl != null || it.mp4Url != null }
     }
 
@@ -750,6 +822,17 @@ class PlayerActivity : AppCompatActivity() {
         val tracks: Tracks = player.currentTracks
         val items = ArrayList<String>()
         val actions = ArrayList<() -> Unit>()
+
+        // Source selector (v1.1.15): current stream + decoded download sources
+        // (720p / 1080p / 4K) when the title exposes any.
+        if (dlSources.isNotEmpty()) {
+            items.add("Source: Stream (current)")
+            actions.add { /* stay on the current stream */ }
+            for (dl in dlSources.take(8)) {
+                items.add("Source: ${dl.label.removeSuffix(" [DL]")}")
+                actions.add { switchToDlSource(dl) }
+            }
+        }
 
         // Video qualities
         val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
