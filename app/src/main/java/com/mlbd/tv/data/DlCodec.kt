@@ -36,9 +36,17 @@ object DlCodec {
                 try { Integer.parseUnsignedInt(it, 16).toUInt() } catch (_: Exception) { null }
             }
 
+    /** Site-internal relative path (`/file/<token>`, `/go/<token>`, `/continue/<id>`). */
+    private val RELATIVE_PATH_RE = Regex("""^/[A-Za-z0-9_~.:/-]{4,600}$""")
+
     /**
      * Decode `data-dl` with the `data-ds` seed after `data-dr` warmup rounds.
      * Returns the plaintext URL, or null on any malformed input (never throws).
+     *
+     * v1.2.0: the live site now encrypts RELATIVE paths (`/file/<token>`)
+     * just as often as absolute URLs — both are accepted. A relative result
+     * is absolutized against the active mirror at resolve time
+     * (Net.absolutizeActive), never handed to ExoPlayer directly.
      */
     fun decode(dataDl: String?, dataDs: String?, dataDr: Int): String? {
         if (dataDl.isNullOrBlank()) return null
@@ -57,7 +65,10 @@ object DlCodec {
             out[i] = (((cipher[i].toInt() and 0xFF) xor ((x shr 16) and 255u).toInt()) and 0xFF).toByte()
         }
         val s = String(out)
-        return s.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        return s.takeIf {
+            it.startsWith("http://") || it.startsWith("https://") ||
+                RELATIVE_PATH_RE.matches(it)
+        }
     }
 
     /** Decode every attribute triple of an anchor; null when not a real link. */
@@ -116,8 +127,13 @@ object DlCodec {
             if (Scraper.isAdLink(url) && !url.contains("/continue/")) return   // /continue/ hops are FOLLOWED later
             val text = a.text().trim()
             val ep = epFromCard ?: episodeNumberOf(cardText) ?: episodeNumberOf(text)
-            val res = resolutionOf("$cardText $text") ?: "Download"
-            val size = sizeOf("$cardText $text")
+            // v1.2.0 FIX: the BUTTON's own label wins ("Download [1080p x264 •
+            // 1.0 GB]"); the card text is only a fallback. The old
+            // resolutionOf("$cardText $text") mislabeled every 1080p button
+            // that followed a 720p sibling on the same card, because the card
+            // text matches 720p FIRST.
+            val res = resolutionOf(text) ?: resolutionOf(cardText) ?: "Download"
+            val size = sizeOf(text) ?: sizeOf(cardText)
             val label = buildString {
                 if (ep != null) append("Ep $ep") else append(if (container == "zip") "Season Pack" else "Download")
                 append(" · $res")
@@ -159,9 +175,50 @@ object DlCodec {
             add(a, a.ownerDocument()?.selectFirst("#mlbdSeasonZipDownloads")?.text()
                 ?: a.text(), null, "zip")
         }
-        if (out.size > 60) out.subList(60, out.size).clear()   // 1GB-device cap
+        if (out.size > 400) out.subList(400, out.size).clear()  // bounded for 1GB devices
         return out
     }
+
+    /**
+     * Season ZIP grid (`#mlbdSeasonZipDownloads .mlbd-zip-card`): COMBINED
+     * bundles that cover whole episode ranges the per-episode grid misses
+     * (live page: "Episode 1-2", "Episode 32-33", "Episode 68-69"). Every
+     * episode inside the range becomes one DownloadLink so the unified list
+     * can offer those otherwise-missing episodes ("DL STREAM · combined ZIP").
+     * Ranges are bounded; malformed titles are skipped. Never throws.
+     */
+    fun parseZipCards(html: String): List<DownloadLink> {
+        val out = ArrayList<DownloadLink>()
+        return try {
+            val doc = Jsoup.parse(html)
+            for (card in doc.select("#mlbdSeasonZipDownloads .mlbd-zip-card, .mlbd-zip-card")) {
+                val title = card.selectFirst(".mlbd-episode-title, h5")?.text() ?: continue
+                val m = RANGE_TITLE_RE.find(title) ?: continue
+                val start = m.groupValues[1].toIntOrNull() ?: continue
+                val end = (m.groupValues[2].toIntOrNull() ?: start).coerceAtMost(start + 300)
+                val cardText = card.text()
+                for (a in card.select("a[data-dl]")) {
+                    val url = decodeAnchor(a) ?: continue
+                    val res = resolutionOf(cardText) ?: "720p"
+                    val size = sizeOf(cardText)
+                    for (ep in start..end) {
+                        out.add(DownloadLink(
+                            "Ep $ep · $res" + (size?.let { " ($it)" } ?: "") +
+                                " (combined ZIP $start-$end) [DL]",
+                            ep, res, size, url))
+                    }
+                }
+            }
+            if (out.size > 400) out.subList(400, out.size).clear()
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /** Combined-bundle titles: "Episode 68-69", "Episodes 1-2", "Episode 1 to 2". */
+    private val RANGE_TITLE_RE =
+        Regex("""episode[s]?\s*(\d{1,4})\s*(?:-|–|—|to|\s)\s*(\d{1,4})""", RegexOption.IGNORE_CASE)
 
     // ---- pure hop / media-URL helpers (unit-tested) --------------------------
 
@@ -181,19 +238,71 @@ object DlCodec {
         return "https://drive.google.com/uc?export=download&id=${m.groupValues[1]}"
     }
 
-    /** The site's online-streaming disabled notice (Bengali). */
+    /**
+     * The site's online-streaming disabled / restoring notices (Bengali).
+     * v1.2.0: the /p/<token> player page now answers with a NEW variant —
+     * "এই মুহূর্তে অনলাইনে দেখা যাচ্ছে না … স্ট্রিম সার্ভারটি সাময়িকভাবে
+     * বন্ধ … Restore হচ্ছে … এখনই ডাউনলোড করে দেখে নিন" — matched here so
+     * the unified list falls back to DL STREAM rows immediately instead of
+     * waiting for a timeout.
+     */
     fun isMaintenanceNotice(html: String): Boolean =
         html.contains("অনলাইন স্ট্রিমিং সাময়িকভাবে বন্ধ") ||
-            html.contains("স্ট্রিমিং সাময়িকভাবে বন্ধ")
+            html.contains("স্ট্রিমিং সাময়িকভাবে বন্ধ") ||
+            html.contains("সাময়িকভাবে বন্ধ") ||           // common tail of every variant
+            html.contains("অনলাইনে দেখা যাচ্ছে না") ||      // "can't watch online right now"
+            html.contains("Restore হচ্ছে")                 // "being restored" banner
+
+    /**
+     * Gateway pages hide their real targets in `a[data-g]` anchors: the page
+     * script carries a repeating XOR key (`var K="<hex>"`) and decodes each
+     * anchor to an internal `/go/<token>` path. Extract [pairs] of (key,
+     * targets) here so the hop pipeline can follow the same flow as the
+     * browser. Never throws; empty list when the page has no such scheme.
+     */
+    fun decodeDataGTargets(html: String): List<String> {
+        if (!html.contains("data-g")) return emptyList()
+        val key = Regex("""var\s+K\s*=\s*"([0-9a-fA-F]{12,64})"""").find(html)?.groupValues?.get(1)
+            ?: return emptyList()
+        val targets = ArrayList<String>()
+        return try {
+            for (m in Regex("""data-g="([A-Za-z0-9_+/-=]+)"""").findAll(html)) {
+                val plain = try {
+                    val b = m.groupValues[1].replace('-', '+').replace('_', '/')
+                    val padded = b + "====".slice(0 until (4 - b.length % 4) % 4)
+                    val bytes = Base64.decode(padded, Base64.DEFAULT)
+                    val kb = key.toByteArray()
+                    String(ByteArray(bytes.size) { i ->
+                        (bytes[i].toInt() xor kb[i % kb.size].toInt()).toByte()
+                    })
+                } catch (_: Exception) { null }
+                if (plain != null && (plain.startsWith("/") || plain.startsWith("http"))) {
+                    targets.add(plain)
+                }
+            }
+            targets
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 
     /**
      * Pick the best playable stream from a resolved download-target page:
      * a direct video URL beats any scanned media URL. Never throws.
+     *
+     * v1.2.1: the page body is first mined by the DEEP gateway extractor
+     * (`<video>/<source>` elements, direct-host anchors, script `file:` /
+     * `downloadUrl` variables, `atob` Base64 URLs) before the plain
+     * extension-regex fallback — intermediate download pages frequently
+     * embed the real file link without a media extension on the anchor.
      */
     fun pickStream(url: String, html: String?): String? {
         driveDirectUrl(url)?.let { return it }
         if (isDirectVideoUrl(url)) return url
         if (html != null) {
+            for (u in Scraper.extractDirectMediaUrls(html)) {
+                if (!Scraper.isAdLink(u)) return u
+            }
             for (s in Scraper.fallbackStreamsPublic(html)) {
                 val u = s.mp4Url ?: s.hlsUrl ?: continue
                 if (!Scraper.isAdLink(u)) return u
