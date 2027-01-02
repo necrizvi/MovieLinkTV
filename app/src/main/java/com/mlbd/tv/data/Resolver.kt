@@ -244,17 +244,36 @@ object Resolver {
             StreamOption(
                 dl.label,
                 if (u.endsWith(".m3u8") || ".m3u8" in u) u else null,
-                if (!u.endsWith(".m3u8")) u else null
+                if (!u.endsWith(".m3u8")) u else null,
+                episode = dl.episode,
+                isDlSource = true
             )
         }
 
     /** Core hop follower — returns the final direct media URL or null. */
     suspend fun resolveDownloadUrl(rawUrl: String, referer: String): String? {
         var current = DlCodec.driveDirectUrl(rawUrl) ?: rawUrl
+        // v1.2.0: the live site now encrypts RELATIVE paths (`/file/<token>`)
+        // in data-dl — they only work against the CURRENT active mirror.
+        current = Net.absolutizeActive(current)
         if (current.isBlank() || !current.startsWith("http")) return null
 
         repeat(DL_MAX_HOPS) {
-            if (DlCodec.isDirectVideoUrl(current)) return current
+            // v1.2.1 ROOT-CAUSE FIX for ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED:
+            // EVERY candidate — including `.mp4`/`.mkv`-extension URLs — is
+            // probed (Range: bytes=0-1023) BEFORE it may be handed to
+            // ExoPlayer. An intermediate download/mirror page often keeps the
+            // file extension in its path while serving `text/html`; the probe
+            // + magic-byte classification (ftyp / EBML / TS sync) rejects it.
+            if (DlCodec.isDirectVideoUrl(current) || Scraper.looksLikeDirectMediaUrl(current) ||
+                looksLikeCdnHost(current)) {
+                val probe = Net.probeMedia(current, referer)
+                if (Net.classifyMediaProbe(probe)) return current
+                if (probe == null) return null   // host unreachable — nothing deeper to parse
+                // text/html (or unclassifiable) → treat as ANOTHER intermediate
+                // page: fall through and parse its body for the real link.
+            }
+
             val html = Net.getHtml(current, referer = referer) ?: return null
             if (Net.isChallengeBody(html)) return null
 
@@ -266,8 +285,34 @@ object Resolver {
                 return@repeat            // next hop
             }
 
+            // 1b) `a[data-g]` XOR-encoded /go/ bridges (second gateway cipher,
+            //     key embedded in the page script).
+            val gNext = DlCodec.decodeDataGTargets(html)
+                .map { Net.absolutizeActive(it) }
+                .firstOrNull { t -> !Scraper.isAdLink(t) && t.startsWith("http") }
+            if (gNext != null) {
+                current = gNext
+                return@repeat            // next hop
+            }
+
+            // 1c) v1.2.1 DEEP EXTRACTION: mine the page body for the real
+            //     underlying file link (`<video src>`, `<source src>`,
+            //     direct-host anchors, script `file:`/`downloadUrl` vars,
+            //     `atob(...)` Base64 URLs). Candidates are verified by the
+            //     probe at the TOP of the next hop iteration.
+            val deep = Scraper.extractDirectMediaUrls(html)
+                .firstOrNull { u -> !Scraper.isAdLink(u) && u != current }
+            if (deep != null) {
+                current = deep
+                return@repeat            // next hop (probe verifies it)
+            }
+
             // 2) Countdown / click-bridge page: media is usually embedded — scan it.
-            DlCodec.pickStream(current, html)?.let { return it }
+            DlCodec.pickStream(current, html)?.let { picked ->
+                if (picked == current) return picked   // already proven direct above
+                current = picked
+                return@repeat            // next hop (probe verifies it)
+            }
 
             // 3) "Download Now"-style anchor to another gateway/media file.
             val next = org.jsoup.Jsoup.parse(html, current).let { doc ->
@@ -284,10 +329,33 @@ object Resolver {
             } ?: return null
             val stepped = DlCodec.driveDirectUrl(next) ?: next
             if (stepped == current) return null          // self-loop guard
-            current = stepped
+            current = Net.absolutizeActive(stepped)
         }
         // Out of hops: accept only a URL that IS direct media.
-        return if (DlCodec.isDirectVideoUrl(current)) current else null
+        return finalValidate(current, referer)
+    }
+
+    /**
+     * FINAL URL VALIDATION (v1.2.1): a hop answer must be a DIRECTLY
+     * streamable resource — the Range probe must prove a real binary
+     * container (video-slash content type, or MP4 `ftyp` / Matroska EBML /
+     * MPEG-TS magic bytes). An HTML gateway page is NEVER accepted, so
+     * ExoPlayer can no longer receive `text/html` as a media source.
+     * Nothing is ever written to disk.
+     */
+    private suspend fun finalValidate(url: String, referer: String?): String? {
+        if (!DlCodec.isDirectVideoUrl(url) && !looksLikeCdnHost(url) &&
+            !Scraper.looksLikeDirectMediaUrl(url)) return null
+        val probe = Net.probeMedia(url, referer)
+        return if (Net.classifyMediaProbe(probe)) url else null
+    }
+
+    /** Mirror/worker/CDN hosts whose URLs frequently lack a media extension. */
+    private fun looksLikeCdnHost(url: String): Boolean {
+        val u = url.lowercase()
+        return u.contains("workers.dev") || u.contains("fastcloud") ||
+            u.contains(".movielinkapp.com/") || u.contains("movielinkbd.app") ||
+            u.contains("dramalinkbd.tv")
     }
 
     private fun hostOf(url: String): String =

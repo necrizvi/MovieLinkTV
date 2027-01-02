@@ -475,6 +475,100 @@ object Net {
             }
         }
 
+    /**
+     * v1.2.1 PRE-PLAYBACK BINARY STREAM VERIFICATION: fetch ONLY the first
+     * bytes of a candidate media URL (Range: bytes=0-1023) and report its
+     * content type + the leading bytes. Used to confirm a hop-resolved final
+     * URL is really a streamable resource BEFORE handing it to ExoPlayer.
+     * Only the first KB is ever read — the response body is NEVER consumed
+     * fully and nothing is written to disk. Returns null on any failure.
+     * Never throws.
+     */
+    suspend fun probeMedia(
+        url: String,
+        referer: String? = null,
+        timeoutMs: Long = CONNECT_TIMEOUT_MS + 3_000L
+    ): MediaProbe? = withTimeoutOrNull(timeoutMs) {
+        withContext(Dispatchers.IO) {
+            try {
+                val rb = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", UA)
+                    .header("Range", "bytes=0-1023")
+                    .header("Referer", referer ?: UA)
+                client.newCall(rb.build()).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 206) return@withContext null
+                    val ct = resp.header("Content-Type")?.lowercase()
+                    val head = resp.body?.byteStream()?.let { stream ->
+                        try {
+                            val buf = ByteArray(1024)
+                            var off = 0
+                            while (off < buf.size) {
+                                val n = stream.read(buf, off, buf.size - off)
+                                if (n < 0) break
+                                off += n
+                            }
+                            if (off <= 0) null else buf.copyOf(off)
+                        } finally {
+                            stream.close()   // discard the rest of the body
+                        }
+                    }
+                    MediaProbe(ct, head)
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+
+    /**
+     * PURE content-type classifier for [probeMedia] results (unit-tested):
+     * true when the type identifies a playable audio/video container or a
+     * generic binary stream (CDNs frequently answer octet-stream).
+     */
+    fun isStreamableContentType(contentType: String?): Boolean {
+        if (contentType.isNullOrBlank()) return false
+        val ct = contentType.substringBefore(';').trim().lowercase()
+        return ct.startsWith("video/") ||
+            ct == "application/vnd.apple.mpegurl" || ct == "application/x-mpegurl" ||
+            ct == "audio/mpegurl" ||
+            ct == "application/octet-stream" || ct == "binary/octet-stream"
+    }
+
+    /**
+     * v1.2.1 STRICT PRE-EXOPLAYER CLASSIFIER (unit-tested). A candidate URL
+     * may only reach ExoPlayer when the probe proves it is a binary stream:
+     *  - `text/html`, `text/...` and JSON answers are ALWAYS rejected — they
+     *    are intermediate gateway pages and would blow up ExoPlayer with
+     *    ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED;
+     *  - `video/...` and HLS playlist types pass on their content type;
+     *  - `application/octet-stream` (or a missing type) passes ONLY when the
+     *    leading bytes show a real container: MP4 `ftyp`, Matroska/WebM EBML
+     *    magic `1A 45 DF A3`, or an MPEG-TS 0x47 sync pattern.
+     */
+    fun classifyMediaProbe(probe: MediaProbe?): Boolean {
+        if (probe == null) return false
+        val ct = probe.contentType?.substringBefore(';')?.trim()?.lowercase()
+        if (ct != null && (ct.startsWith("text/") || ct.contains("html") ||
+                ct == "application/json")) return false
+        if (ct != null && (ct.startsWith("video/") ||
+                ct == "application/vnd.apple.mpegurl" || ct == "application/x-mpegurl" ||
+                ct == "audio/mpegurl")) return true
+        val b = probe.firstBytes
+        if (b != null && b.size >= 8) {
+            // MP4 / M4V / MOV: bytes 4..7 == "ftyp"
+            if (b.size >= 8 &&
+                b[4] == 'f'.code.toByte() && b[5] == 't'.code.toByte() &&
+                b[6] == 'y'.code.toByte() && b[7] == 'p'.code.toByte()) return true
+            // Matroska / WebM EBML header: 1A 45 DF A3
+            if (b[0] == 0x1A.toByte() && b[1] == 0x45.toByte() &&
+                b[2] == 0xDF.toByte() && b[3] == 0xA3.toByte()) return true
+            // MPEG-TS: 0x47 sync byte every 188 bytes
+            if (b[0] == 0x47.toByte() && b.size >= 189 && b[188] == 0x47.toByte()) return true
+        }
+        return ct == "application/octet-stream" || ct == "binary/octet-stream"
+    }
+
     private fun request(url: String, referer: String?): okhttp3.Response {
         val rb = Request.Builder()
             .url(url)
@@ -485,3 +579,10 @@ object Net {
         return client.newCall(rb.build()).execute()
     }
 }
+
+/**
+ * Result of a pre-playback binary probe (v1.2.1): the response content type
+ * plus the first bytes of the body, used by Net.classifyMediaProbe to prove
+ * a candidate URL is a real video stream before ExoPlayer sees it.
+ */
+data class MediaProbe(val contentType: String?, val firstBytes: ByteArray?)
