@@ -11,8 +11,8 @@ android {
         applicationId "com.mlbd.tv"
         minSdk 21          // Android 5.0 Lollipop, runs on 1GB-RAM TV boxes
         targetSdk 34
-        versionCode 15
-        versionName "1.1.15"
+        versionCode 18
+        versionName "1.2.2"
         resConfigs "en"    // strip unused locales to keep resources small
         multiDexEnabled true
 
