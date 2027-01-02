@@ -194,8 +194,13 @@ class StreamsAdapter(
     override fun onBindViewHolder(h: SVH, pos: Int) {
         val s = streams[pos]
         h.label.text = s.label
+        // v1.2.0 kind badges: online rows show their transport (+ "·DL" when a
+        // decoded download fallback exists); download-source-only rows show
+        // the spec's "DL STREAM" marker.
         h.kind.text = when {
-            s.hlsUrl != null && s.mp4Url != null -> "HLS+MP4"
+            s.isDlSource -> "DL STREAM"
+            s.hlsUrl != null && s.mp4Url != null ->
+                if (s.dlResolutions.isNotEmpty()) "HLS+MP4·DL" else "HLS+MP4"
             s.hlsUrl != null -> "HLS"
             s.mp4Url != null -> "MP4"
             s.downloadUrl != null -> "DL"     // download-source row, resolved on OK

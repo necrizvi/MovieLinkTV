@@ -85,6 +85,24 @@
 
             <View android:layout_width="0dp" android:layout_height="1dp" android:layout_weight="1" />
 
+            <!-- v1.2.0 Quality pill: engine state "Auto (1080p)" / "Auto (720p)"
+                 or the user-locked tier. Non-focusable status readout. -->
+            <TextView
+                android:id="@+id/qualityPill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="4dp"
+                android:background="#33263a4a"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:paddingTop="3dp"
+                android:paddingBottom="3dp"
+                android:text="Auto"
+                android:textColor="#37D9EE"
+                android:textSize="12sp"
+                android:focusable="false"
+                android:clickable="false" />
+
             <Button
                 android:id="@+id/btnAspect"
                 android:layout_width="wrap_content"
@@ -92,6 +110,18 @@
                 android:layout_marginStart="8dp"
                 android:background="@drawable/bg_btn"
                 android:text="Aspect"
+                android:textColor="@color/text_primary"
+                android:focusable="true" />
+
+            <!-- v1.2.0 Episodes drawer: mixed online/DL episode switching
+                 without ever leaving PlayerActivity. -->
+            <Button
+                android:id="@+id/btnEpisodes"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginStart="8dp"
+                android:background="@drawable/bg_btn"
+                android:text="Episodes"
                 android:textColor="@color/text_primary"
                 android:focusable="true" />
 
@@ -204,7 +234,7 @@
         android:layout_gravity="center"
         android:background="@color/overlay_scrim"
         android:padding="14dp"
-        android:text="OK: controls · ◀▶ / double-tap seek 10s · ▲▼ aspect/tracks · BACK: hide/exit"
+        android:text="OK: controls · ◀▶ seek 10s · NEXT/PREV: episode · BACK: hide/exit"
         android:textColor="@color/text_primary"
         android:textSize="13sp"
         android:visibility="visible" />

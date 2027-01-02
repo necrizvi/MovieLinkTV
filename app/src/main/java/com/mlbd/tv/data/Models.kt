@@ -40,13 +40,27 @@ data class Rail(val title: String, val showAllHref: String?, val cards: List<Med
 /** Category pill for the top navigation row. */
 data class Category(val label: String, val href: String)
 
-/** One playable stream option (episode or movie) extracted from the player page. */
+/**
+ * One playable stream option (episode or movie) extracted from the player
+ * page or the unified episode list (v1.2.0).
+ *
+ * SOURCE KINDS (a row has exactly one):
+ *  - online  : hlsUrl and/or mp4Url from window.__PD2 (HLS + progressive MP4)
+ *  - dl      : only downloadUrl set — a decoded (LCG `data-dl`) gateway link
+ *              that must be hop-resolved to a direct video before playback
+ */
 data class StreamOption(
-    val label: String,   // "Movie", "Ep 1", "Master (auto quality)"…
+    val label: String,   // "Movie", "Ep 1", "Auto Quality (HLS)"…
     val hlsUrl: String?, // HLS master playlist (Media3 plays natively)
     val mp4Url: String?, // progressive MP4 fallback
-    val downloadUrl: String? = null  // decoded download-source URL needing hop
-                                     // resolution before playback (v1.1.15)
+    val downloadUrl: String? = null,  // decoded download-source URL needing hop
+                                      // resolution before playback (v1.1.15)
+    val episode: Int? = null,         // episode number (series), null for movies
+    val dlResolutions: List<String> = emptyList(), // resolutions of the episode's
+                                                   // decoded download buttons —
+                                                   // the DL fallback of an ONLINE
+                                                   // episode (e.g. ["720P","1080P"])
+    val isDlSource: Boolean = false   // true = download-source-only row ("DL STREAM")
 )
 
 /** Result of parsing a detail page. */
@@ -68,3 +82,54 @@ data class ServerState(
     val proxyUrl: String?,
     val source: String       // "hub", "apex-dynamic", "mirror", "cache", "manual"
 )
+
+/**
+ * Intent handoff codec for the UNIFIED episode list (v1.2.0): DetailActivity
+ * hands PlayerActivity the full ordered episode list (mixed online / DL
+ * sources) as a compact JSON extra so Next/Prev auto-continue and the episode
+ * drawer can switch sources WITHOUT ever leaving the player.
+ */
+object EpisodeListJson {
+
+    fun encode(streams: List<StreamOption>): String {
+        val arr = org.json.JSONArray()
+        for (s in streams) {
+            val o = org.json.JSONObject()
+            o.put("l", s.label)
+            s.hlsUrl?.let { o.put("h", it) }
+            s.mp4Url?.let { o.put("m", it) }
+            s.downloadUrl?.let { o.put("d", it) }
+            s.episode?.let { o.put("e", it) }
+            if (s.dlResolutions.isNotEmpty()) o.put("r", s.dlResolutions.joinToString(","))
+            if (s.isDlSource) o.put("x", true)
+            arr.put(o)
+        }
+        return arr.toString()
+    }
+
+    fun decode(json: String?): List<StreamOption> {
+        if (json.isNullOrBlank()) return emptyList()
+        val out = ArrayList<StreamOption>()
+        return try {
+            val arr = org.json.JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val label = o.optString("l")
+                if (label.isBlank()) continue
+                val hls = o.optString("h").takeIf { it.startsWith("http") }
+                val mp4 = o.optString("m").takeIf { it.startsWith("http") }
+                val dl = o.optString("d").takeIf { it.isNotBlank() }
+                if (hls == null && mp4 == null && dl == null) continue
+                out.add(StreamOption(
+                    label, hls, mp4, dl,
+                    if (o.has("e")) o.optInt("e").takeIf { it > 0 } else null,
+                    o.optString("r").split(',').filter { it.isNotBlank() },
+                    o.optBoolean("x", false)
+                ))
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+}
